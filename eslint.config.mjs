@@ -42,6 +42,9 @@ export default tseslint.config(
       '@typescript-eslint/only-throw-error': 'off',
       '@typescript-eslint/no-redundant-type-constituents': 'off',
       'no-case-declarations': 'off',
+      // V3 nit: un `case` duplicado dejó código muerto con efecto de autorización.
+      'no-duplicate-case': 'error',
+      'default-case-last': 'error',
       'no-constant-binary-expression': 'off',
       'prefer-const': 'warn',
       '@typescript-eslint/no-unused-vars': 'off',

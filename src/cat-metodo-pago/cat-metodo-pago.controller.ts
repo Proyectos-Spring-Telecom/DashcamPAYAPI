@@ -32,7 +32,7 @@ import { TenantExempt } from 'src/common/tenant/tenant-resource.decorator';
 export class CatMetodoPagoController {
   constructor(private readonly catMetodoPagoService: CatMetodoPagoService) {}
 
-  @Roles(1, 2)
+  @Roles(1) // N-05: catálogo global, solo superadministrador
   @UseGuards(JwtAuthGuard)
   @Post()
   @ApiOperation({
@@ -103,7 +103,7 @@ export class CatMetodoPagoController {
     return this.catMetodoPagoService.findOne(id);
   }
 
-  @Roles(1, 2)
+  @Roles(1) // N-05: catálogo global, solo superadministrador
   @UseGuards(JwtAuthGuard)
   @Put(':id')
   @ApiOperation({
@@ -139,7 +139,7 @@ export class CatMetodoPagoController {
     );
   }
 
-  @Roles(1, 2)
+  @Roles(1) // N-05: catálogo global, solo superadministrador
   @UseGuards(JwtAuthGuard)
   @Patch(':id')
   @ApiOperation({
@@ -172,7 +172,7 @@ export class CatMetodoPagoController {
     );
   }
 
-  @Roles(1, 2)
+  @Roles(1) // N-05: catálogo global, solo superadministrador
   @UseGuards(JwtAuthGuard)
   @Delete(':id')
   @ApiOperation({

@@ -143,4 +143,37 @@ export class ValidadoresController {
       +req.user.rol,
     );
   }
+
+  /**
+   * D3-02: emite o rota la credencial `x-device-token` del dispositivo.
+   * El token se devuelve una sola vez; en BD solo queda su SHA-256.
+   */
+  @Post(':id/device-token')
+  @Roles(1, 2)
+  emitirTokenDispositivo(
+    @Param('id', ParseIntPipe) id: number,
+    @Request() req,
+  ) {
+    return this.ValidadoresService.emitirTokenDispositivo(
+      id,
+      +req.user.userId,
+      +req.user.cliente,
+      +req.user.rol,
+    );
+  }
+
+  /** D3-02: revoca la credencial `x-device-token` del dispositivo. */
+  @Delete(':id/device-token')
+  @Roles(1, 2)
+  revocarTokenDispositivo(
+    @Param('id', ParseIntPipe) id: number,
+    @Request() req,
+  ) {
+    return this.ValidadoresService.revocarTokenDispositivo(
+      id,
+      +req.user.userId,
+      +req.user.cliente,
+      +req.user.rol,
+    );
+  }
 }

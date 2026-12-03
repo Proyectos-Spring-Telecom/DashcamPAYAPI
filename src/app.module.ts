@@ -9,6 +9,7 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { CommonModule } from './common/common.module';
 import { mysqlSslOption } from './common/mysql-ssl';
+import { ThrottlerStorageResiliente } from './common/throttler-storage';
 import { UsuariosModule } from './usuarios/usuarios.module';
 import { AuthModule } from './auth/auth.module';
 import { BitacoraModule } from './bitacora/bitacora.module';
@@ -89,27 +90,32 @@ import { RolesGuard } from './guard/roles.guard';
         JWT_EXPIRES_IN: Joi.string().required(),
         JWT_REFRESH_SECRET: Joi.string().required(),
         JWT_REFRESH_EXPIRES: Joi.string().default('7d'),
-        JWT_PURPOSE_SECRET: Joi.string().required(),
+        // WP-3.15f: obligatorio y distinto de JWT_SECRET (sin fallback).
+        JWT_PURPOSE_SECRET: Joi.string()
+          .required()
+          .invalid(Joi.ref('JWT_SECRET'))
+          .messages({ 'any.invalid': 'JWT_PURPOSE_SECRET debe ser distinto de JWT_SECRET' }),
         JWT_CONFIRMACION: Joi.string().default('15m'),
         JWT_ISSUER: Joi.string().default('dashcampay-api'),
         JWT_AUDIENCE: Joi.string().default('dashcampay'),
         RECARGA_MONTO_MAX: Joi.number().default(10000),
-        ENFORCE_PIN_BINDING: Joi.string().valid('true', 'false').default('true'),
-        ENFORCE_CVV2_FORBIDDEN: Joi.string()
-          .valid('true', 'false')
-          .default('true'),
-        ENFORCE_VERIFY_USERNAME: Joi.string()
-          .valid('true', 'false')
-          .default('true'),
         ENFORCE_IDEMPOTENCY_KEY: Joi.string()
           .valid('true', 'false')
+          .default('true'),
+        TPV_CARD_ENABLED: Joi.string()
+          .valid('true', 'false')
           .default('false'),
-        ENFORCE_CASH_RECHARGE_ROLES: Joi.string()
+        // WP-3.15c: QR del monedero firmado. Mientras los validadores no envíen
+        // qrToken, QR_SIGNATURE_REQUIRED=false (transición).
+        QR_SIGNATURE_REQUIRED: Joi.string()
           .valid('true', 'false')
-          .default('true'),
-        ENFORCE_ROLES_DENY_DEFAULT: Joi.string()
-          .valid('true', 'false')
-          .default('true'),
+          .default('false'),
+        QR_SIGNING_SECRET: Joi.when('QR_SIGNATURE_REQUIRED', {
+          is: 'true',
+          then: Joi.string().min(32).required(),
+          otherwise: Joi.string().min(32).allow('').optional(),
+        }),
+        QR_TTL_SECONDS: Joi.number().integer().min(30).max(86400).default(900),
         AWS_REGION: Joi.string().required(),
         AWS_ACCESS_KEY_ID: Joi.string().required(),
         AWS_SECRET_ACCESS_KEY: Joi.string().required(),
@@ -127,7 +133,14 @@ import { RolesGuard } from './guard/roles.guard';
         NETPAY_BASE_URL: Joi.string().uri().optional(),
         NETPAY_PUBLIC_KEY: Joi.string().optional(),
         NETPAY_PRIVATE_KEY: Joi.string().optional(),
-        FRONTEND_BASE_URL: Joi.string().uri().optional(),
+        // WP-3.15d: obligatorio en producción; sin default a /dev.
+        FRONTEND_BASE_URL: Joi.string()
+          .uri({ scheme: ['https', 'http'] })
+          .when('NODE_ENV', {
+            is: 'production',
+            then: Joi.string().uri({ scheme: ['https'] }).required(),
+            otherwise: Joi.optional(),
+          }),
         CORS_ORIGINS: Joi.string().optional(),
         ENFORCE_HTTPS: Joi.string().valid('true', 'false').default('false'),
         SWAGGER_ENABLED: Joi.string().valid('true', 'false').default('false'),
@@ -137,13 +150,17 @@ import { RolesGuard } from './guard/roles.guard';
         LOCKOUT_MINUTES: Joi.number().default(30),
         OTP_MAX_ATTEMPTS: Joi.number().default(5),
         OTP_PEPPER: Joi.string().min(32).required(),
-        BITACORA_HMAC_SECRET: Joi.string().required(),
+        // V3-C-01: misma exigencia que OTP_PEPPER.
+        BITACORA_HMAC_SECRET: Joi.string().min(32).required(),
         DB_TIME_OFFSET_HOURS: Joi.number().default(-6),
         ABIERTA_TTL_HOURS: Joi.number().default(4),
         ABIERTA_SWEEP_MINUTES: Joi.number().default(15),
         RESERVA_STALE_MINUTES: Joi.number().default(15),
         CONCILIACION_ENABLED: Joi.string().valid('true', 'false').default('true'),
+        // WP-4.5/H-55: con REDIS_URL se comparten throttler, Socket.IO y la
+        // cola de correo entre instancias.
         REDIS_URL: Joi.string().optional(),
+        MAIL_QUEUE_ENABLED: Joi.string().valid('true', 'false').default('true'),
         RETENCION_POSICIONES_DIAS: Joi.number().default(0),
         RETENCION_BITACORA_DIAS: Joi.number().default(0),
         RETENCION_REFRESH_DIAS: Joi.number().default(0),
@@ -152,7 +169,9 @@ import { RolesGuard } from './guard/roles.guard';
         DB_SLOW_QUERY_MS: Joi.number().default(2000),
         TRUST_PROXY_HOPS: Joi.number().default(1),
         MAX_PIN_ATTEMPTS: Joi.number().default(5),
-        DB_SSL: Joi.string().valid('true', 'false').default('false'),
+        // V3-C-02: TLS a MySQL activo por defecto.
+        DB_SSL: Joi.string().valid('true', 'false').default('true'),
+        DB_SSL_CA: Joi.string().optional(),
         DB_SSL_REJECT_UNAUTHORIZED: Joi.string()
           .valid('true', 'false')
           .default('true'),
@@ -165,12 +184,20 @@ import { RolesGuard } from './guard/roles.guard';
       }),
     }),
 
-    ThrottlerModule.forRoot([
-      {
-        ttl: 60000,
-        limit: 100,
-      },
-    ]),
+    // WP-4.5: con REDIS_URL los contadores se comparten entre instancias.
+    ThrottlerModule.forRootAsync({
+      useFactory: () => ({
+        throttlers: [
+          {
+            ttl: 60000,
+            limit: 100,
+          },
+        ],
+        ...(process.env.REDIS_URL
+          ? { storage: ThrottlerStorageResiliente.desdeUrl(process.env.REDIS_URL) }
+          : {}),
+      }),
+    }),
 
     ScheduleModule.forRoot(),
 

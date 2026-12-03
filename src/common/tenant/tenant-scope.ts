@@ -22,7 +22,7 @@ export async function assertPadresEnTenant(
   };
   for (const [recurso, id] of Object.entries(padres)) {
     if (id === undefined || id === null || id === '') continue;
-    const resolver = ownershipResolvers[recurso as Recurso];
+    const resolver = ownershipResolvers[recurso];
     if (!resolver || !(await resolver(ds, id, user))) {
       throw new NotFoundException(`${recurso} no encontrado.`);
     }

@@ -6,7 +6,6 @@ import {
   CallHandler,
 } from '@nestjs/common';
 import { Observable } from 'rxjs';
-import { SecurityFlags } from 'src/common/security-flags';
 
 /**
  * Se ejecuta ANTES del ValidationPipe global: copia alias (nombre, apellidos, telefono)
@@ -19,10 +18,8 @@ export class NormalizeCreateCustomerBodyInterceptor implements NestInterceptor {
     const b = req.body;
 
     if (b && typeof b === 'object' && !Array.isArray(b)) {
-      if (
-        SecurityFlags.cvv2Forbidden() &&
-        (b.cvv2 != null || b.cvv != null || b.CVV2 != null || b.CVV != null)
-      ) {
+      // V3-A-02: CVV prohibido siempre (PCI DSS 3.3.1), sin flag.
+      if (b.cvv2 != null || b.cvv != null || b.CVV2 != null || b.CVV != null) {
         throw new BadRequestException(
           'cvv2 no está permitido en esta operación.',
         );

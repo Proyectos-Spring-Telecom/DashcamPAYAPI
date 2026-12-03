@@ -295,9 +295,12 @@ export const ownershipResolvers: Record<string, OwnershipResolver> = {
     const col = esPublicId(id) ? 'td.PublicId' : 'td.Id';
     const row = (
       await ds.query(
-        'SELECT m.IdCliente AS IdCliente, m.IdPasajero AS IdPasajero' +
+        // V2-22: dueño al momento de la operación (snapshot); filas sin
+        // snapshot (previas a la migración 20) caen al dueño actual.
+        'SELECT CASE WHEN td.IdClienteDueno IS NOT NULL THEN td.IdClienteDueno ELSE m.IdCliente END AS IdCliente,' +
+          ' CASE WHEN td.IdClienteDueno IS NOT NULL THEN td.IdPasajeroDueno ELSE m.IdPasajero END AS IdPasajero' +
           ' FROM TransaccionesDebito td' +
-          ' INNER JOIN Monederos m ON td.NumeroSerieMonedero = m.NumeroSerie' +
+          ' LEFT JOIN Monederos m ON td.NumeroSerieMonedero = m.NumeroSerie' +
           ' WHERE ' +
           col +
           ' = ? LIMIT 1',
@@ -313,10 +316,28 @@ export const ownershipResolvers: Record<string, OwnershipResolver> = {
     );
   },
   transaccionRecarga: porClienteOPasajero(
-    `SELECT m.IdCliente AS IdCliente, m.IdPasajero AS IdPasajero
+    // V2-22: snapshot del dueño; sin snapshot, dueño actual.
+    `SELECT CASE WHEN tr.IdClienteDueno IS NOT NULL THEN tr.IdClienteDueno ELSE m.IdCliente END AS IdCliente,
+            CASE WHEN tr.IdClienteDueno IS NOT NULL THEN tr.IdPasajeroDueno ELSE m.IdPasajero END AS IdPasajero
        FROM TransaccionesRecarga tr
-       INNER JOIN Monederos m ON tr.NumeroSerieMonedero = m.NumeroSerie
+       LEFT JOIN Monederos m ON tr.NumeroSerieMonedero = m.NumeroSerie
       WHERE tr.Id = ? LIMIT 1`,
+  ),
+
+  // --- Reservas TPV (T-M1): id = ClaveIdempotencia (texto) ---
+  // Recarga: el tenant es el del monedero reservado.
+  reservaRecargaByClave: porIdCliente(
+    `SELECT m.IdCliente AS IdCliente
+       FROM ReservasRecarga r
+       INNER JOIN Monederos m ON m.NumeroSerie = r.NumeroSerieMonedero
+      WHERE r.ClaveIdempotencia = ? LIMIT 1`,
+  ),
+  // Débito: el tenant es el del viaje reservado.
+  reservaDebitoTarjetaByClave: porIdCliente(
+    `SELECT vi.IdCliente AS IdCliente
+       FROM ReservasDebitoTarjeta r
+       INNER JOIN Viajes vi ON vi.Id = r.IdViaje
+      WHERE r.ClaveIdempotencia = ? LIMIT 1`,
   ),
 
   // --- Recursos con IdCliente directo ---

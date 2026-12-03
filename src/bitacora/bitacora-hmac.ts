@@ -85,6 +85,6 @@ export function coerceBitacoraQuery(query: unknown): object | null {
       return {};
     }
   }
-  if (typeof query === 'object') return query as object;
+  if (typeof query === 'object') return query;
   return {};
 }

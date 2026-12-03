@@ -111,6 +111,19 @@ export class RecargaTarjetaTerminal1737900015000 implements MigrationInterface {
   }
 
   public async down(q: QueryRunner): Promise<void> {
+    // T-B8: no revertir si el método 5 ya tiene uso: se perdería la evidencia
+    // de cobro y el DELETE de CatMetodoPago dejaría referencias colgando.
+    const uso: Array<{ cnt: number | string }> = await q.query(`
+      SELECT
+        (SELECT COUNT(*) FROM TransaccionesRecarga WHERE IdMetodoPago = 5) +
+        (SELECT COUNT(*) FROM ReservasRecarga WHERE Origen = 'TPV') AS cnt
+    `);
+    if (Number(uso[0]?.cnt ?? 0) > 0) {
+      throw new Error(
+        'RecargaTarjetaTerminal.down(): existen recargas o reservas TPV. ' +
+          'Respáldelas y elimínelas manualmente antes de revertir.',
+      );
+    }
     const dropRecarga = [
       'TerminalNetPay',
       'AfiliacionNetPay',
@@ -173,6 +186,11 @@ export class RecargaTarjetaTerminal1737900015000 implements MigrationInterface {
     table: string,
     column: string,
   ): Promise<void> {
+    // T-I1: identificadores solo desde listas internas; se validan igual
+    // porque el lint permite interpolar `table`/`column` en migraciones.
+    if (!/^[A-Za-z0-9_]+$/.test(table) || !/^[A-Za-z0-9_]+$/.test(column)) {
+      throw new Error(`Identificador SQL inválido: ${table}.${column}`);
+    }
     const rows: Array<{ cnt: number | string }> = await q.query(
       `
       SELECT COUNT(*) AS cnt
