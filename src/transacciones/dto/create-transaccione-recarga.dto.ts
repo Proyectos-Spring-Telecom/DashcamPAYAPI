@@ -10,7 +10,9 @@ import {
   MaxLength,
   ValidateIf,
   ValidateNested,
+  Matches,
 } from 'class-validator';
+import { CLAVE_IDEMPOTENCIA_REGEX } from 'src/common/idempotencia';
 import { Transform, Type } from 'class-transformer';
 import { EnumTipoTransaccion, EnumMetodoPago } from 'src/common/estatus.enum';
 import { PagoTerminalDto } from './pago-terminal.dto';
@@ -208,8 +210,7 @@ export class CreateTransaccioneRecargaDto {
       httpBrowserScreenWidth: '1718',
       httpBrowserTimeDifference: '360',
     },
-    description:
-      'Información del dispositivo para Netpay (e-commerce)',
+    description: 'Información del dispositivo para Netpay (e-commerce)',
   })
   @ValidateIf(esTarjetaEcommerce)
   @IsOptional()
@@ -232,6 +233,10 @@ export class CreateTransaccioneRecargaDto {
   @IsString()
   @IsOptional()
   @MaxLength(64)
+  @Matches(CLAVE_IDEMPOTENCIA_REGEX, {
+    message:
+      'claveIdempotencia debe tener 8-64 caracteres alfanuméricos, "-", "_", "." o ":"',
+  })
   claveIdempotencia?: string;
 
   @ApiPropertyOptional({

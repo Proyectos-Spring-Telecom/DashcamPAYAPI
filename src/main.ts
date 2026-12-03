@@ -97,8 +97,10 @@ async function bootstrap() {
   // CORS valida por origin (esquema + dominio + puerto), NO por ruta.
   app.enableCors({
     origin: (origin, callback) => {
-      // Sin Origin: curl, apps nativas y healthchecks. El navegador sí lo manda.
-      if (!origin || corsOrigins.includes(origin)) {
+      // V3-C-03: solo orígenes de la allowlist reciben cabeceras CORS. Sin
+      // Origin (curl, apps nativas, healthchecks) la petición se procesa igual
+      // pero sin Access-Control-Allow-*: esos clientes no usan CORS.
+      if (origin && corsOrigins.includes(origin)) {
         return callback(null, true);
       }
       // false niega el origen sin devolverlo en el cuerpo del error.

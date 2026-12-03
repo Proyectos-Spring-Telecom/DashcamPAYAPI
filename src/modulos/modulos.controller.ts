@@ -30,7 +30,7 @@ import { TenantExempt } from 'src/common/tenant/tenant-resource.decorator';
 export class ModulosController {
   constructor(private readonly modulosService: ModulosService) {}
 
-  @Roles(1, 2)
+  @Roles(1) // N-05: catálogo global, solo superadministrador
   @Post()
   async create(
     @Body() createModuloDto: CreateModuloDto,
@@ -58,7 +58,7 @@ export class ModulosController {
     return this.modulosService.findOne(+id);
   }
 
-  @Roles(1, 2)
+  @Roles(1) // N-05: catálogo global, solo superadministrador
   @Put(':id')
   async update(
     @Param('id', ParseIntPipe) id: number,
@@ -69,7 +69,7 @@ export class ModulosController {
     return await this.modulosService.update(id, updateModuloDto, idUser);
   }
 
-  @Roles(1, 2)
+  @Roles(1) // N-05: catálogo global, solo superadministrador
   @Patch(':id/estatus')
   async updateModuloEstatus(
     @Param('id') id: string,
@@ -84,7 +84,7 @@ export class ModulosController {
     );
   }
 
-  @Roles(1, 2)
+  @Roles(1) // N-05: catálogo global, solo superadministrador
   @Delete(':id')
   async remove(
     @Param('id', ParseIntPipe) id: number,

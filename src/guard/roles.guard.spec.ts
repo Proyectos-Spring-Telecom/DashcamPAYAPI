@@ -55,14 +55,14 @@ describe('RolesGuard', () => {
     expect(guard.canActivate(ctx({ rol: 2 }))).toBe(false);
   });
 
-  it('ENFORCE_ROLES_DENY_DEFAULT=false permite rol conocido sin @Roles', () => {
+  it('V3-A-01: ENFORCE_ROLES_DENY_DEFAULT=false ya no relaja el deny-by-default', () => {
     process.env.ENFORCE_ROLES_DENY_DEFAULT = 'false';
     jest.spyOn(reflector, 'getAllAndOverride').mockImplementation((key) => {
       if (key === IS_PUBLIC_KEY) return false;
       if (key === ROLES_KEY) return undefined;
       return undefined;
     });
-    expect(guard.canActivate(ctx({ rol: 2 }))).toBe(true);
+    expect(guard.canActivate(ctx({ rol: 2 }))).toBe(false);
   });
 
   it('exige el rol listado en @Roles', () => {

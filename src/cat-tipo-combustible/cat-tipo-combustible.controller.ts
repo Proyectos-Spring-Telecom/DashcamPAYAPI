@@ -37,7 +37,7 @@ export class CatTipoCombustibleController {
     private readonly catTipoCombustibleService: CatTipoCombustibleService,
   ) {}
 
-  @Roles(1, 2)
+  @Roles(1) // N-05: catálogo global, solo superadministrador
   @Post()
   @ApiOperation({
     summary: 'Crear un nuevo tipo de combustible',
@@ -150,7 +150,7 @@ export class CatTipoCombustibleController {
     return this.catTipoCombustibleService.findOne(id);
   }
 
-  @Roles(1, 2)
+  @Roles(1) // N-05: catálogo global, solo superadministrador
   @Patch(':id')
   @ApiOperation({
     summary: 'Actualizar un tipo de combustible',
@@ -195,7 +195,7 @@ export class CatTipoCombustibleController {
     );
   }
 
-  @Roles(1, 2)
+  @Roles(1) // N-05: catálogo global, solo superadministrador
   @Delete(':id')
   @ApiOperation({
     summary: 'Eliminar un tipo de combustible',

@@ -9,9 +9,11 @@ import {
   IsString,
   Max,
   MaxLength,
+  Matches,
   Min,
   ValidateNested,
 } from 'class-validator';
+import { CLAVE_IDEMPOTENCIA_REGEX } from 'src/common/idempotencia';
 import { Transform, Type } from 'class-transformer';
 import { EnumMetodoPago } from 'src/common/estatus.enum';
 import { PagoTerminalDto } from './pago-terminal.dto';
@@ -27,6 +29,10 @@ export class ConfirmarDebitoTarjetaDto {
   @IsString()
   @IsNotEmpty()
   @MaxLength(64)
+  @Matches(CLAVE_IDEMPOTENCIA_REGEX, {
+    message:
+      'claveIdempotencia debe tener 8-64 caracteres alfanuméricos, "-", "_", "." o ":"',
+  })
   claveIdempotencia: string;
 
   @ApiProperty({ example: 123 })
@@ -53,18 +59,23 @@ export class ConfirmarDebitoTarjetaDto {
   })
   @IsNumber({ maxDecimalPlaces: 2 })
   @IsPositive()
+  @Max(10000)
   @Transform(toNumber)
   monto: number;
 
   @ApiPropertyOptional({ example: 18.953314 })
   @IsOptional()
   @IsNumber({ maxDecimalPlaces: 7 })
+  @Min(-90)
+  @Max(90)
   @Transform(toNumber)
   latitud?: number;
 
   @ApiPropertyOptional({ example: -99.235904 })
   @IsOptional()
   @IsNumber({ maxDecimalPlaces: 7 })
+  @Min(-180)
+  @Max(180)
   @Transform(toNumber)
   longitud?: number;
 

@@ -2,7 +2,6 @@ import { CanActivate, ExecutionContext, Injectable } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { IS_PUBLIC_KEY } from './public.decorator';
 import { ROLES_CONOCIDOS, ROLES_KEY } from './roles.decorator';
-import { SecurityFlags } from 'src/common/security-flags';
 
 @Injectable()
 export class RolesGuard implements CanActivate {
@@ -28,8 +27,10 @@ export class RolesGuard implements CanActivate {
       context.getHandler(),
       context.getClass(),
     ]);
+    // V3-A-01: deny-by-default incondicional. Una ruta autenticada sin
+    // @Roles se niega siempre (lint:roles garantiza la cobertura).
     if (!required || required.length === 0) {
-      return !SecurityFlags.rolesDenyDefault();
+      return false;
     }
     return required.includes(rol);
   }

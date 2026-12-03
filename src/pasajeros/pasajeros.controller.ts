@@ -36,6 +36,7 @@ import {
 } from '@nestjs/swagger';
 import { FileInterceptor } from '@nestjs/platform-express';
 import * as multer from 'multer';
+import { MULTER_LIMITES } from 'src/common/upload-limits';
 
 @ApiTags('Pasajeros')
 @ApiBearerAuth('bearer-token')
@@ -54,7 +55,7 @@ export class PasajerosController {
   @UseInterceptors(
     FileInterceptor('documentacion', {
       storage: multer.memoryStorage(),
-      limits: { fileSize: 10 * 1024 * 1024 }, // máximo 10 MB
+      limits: MULTER_LIMITES,
       fileFilter: (req, file, cb) => {
         const allowedTypes = [
           'image/png',

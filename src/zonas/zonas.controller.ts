@@ -1,4 +1,5 @@
 import {
+  Header,
   Controller,
   Get,
   Post,
@@ -52,10 +53,16 @@ export class ZonasController {
     return await this.zonasService.findAllList(+cliente, +idUser, +rol);
   }
 
+  // WP-3.17: ruta duplicada de `by-cliente/:idCliente` (misma lógica).
+  // Se mantiene una versión como alias con cabecera Deprecation (RFC 9745);
+  // retirarla en la siguiente versión mayor.
   @Get('by-idCliente/:idCliente')
+  @Header('Deprecation', 'true')
+  @Header('Link', '</zonas/by-cliente/{idCliente}>; rel="successor-version"')
   @TenantResource({ resolver: 'cliente', idParam: 'idCliente' })
   @ApiOperation({
-    summary: 'Listar zonas por ID de cliente',
+    deprecated: true,
+    summary: 'Listar zonas por ID de cliente (OBSOLETA: usar by-cliente)',
     description:
       'Obtiene todas las zonas activas filtradas por el ID de cliente especificado en la ruta.',
   })

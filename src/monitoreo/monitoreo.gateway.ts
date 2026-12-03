@@ -204,8 +204,10 @@ export class MonitoreoGateway
         }
       }
 
-      // Obtener clientes hijos para crear rooms
-      const { ids } = await this.clienteHijos(payload.cliente);
+      // Obtener clientes hijos para crear rooms.
+      // D3-04/D3-05: el cliente sale de la BD (client.cliente), no del claim
+      // del JWT, que puede estar desactualizado si el usuario cambió de cliente.
+      const { ids } = await this.clienteHijos(client.cliente);
 
       // Unirse a rooms por cada cliente (incluyendo el propio)
       const rooms = ids.map((id) => `cliente:${id}`);
@@ -215,9 +217,9 @@ export class MonitoreoGateway
 
       // Guardar sesi?n en memoria
       this.activeSessions.set(client.id, {
-        userId: payload.id,
-        cliente: payload.cliente,
-        rol: payload.rol,
+        userId: client.userId,
+        cliente: client.cliente,
+        rol: client.rol,
         socket: client,
         rooms: new Set(rooms),
       });
@@ -229,14 +231,14 @@ export class MonitoreoGateway
       this.lastActiveIntervals.set(client.id, interval);
 
       this.logger.log(
-        `Cliente conectado: SocketId: ${client.id} | Usuario: ${payload.id} | Cliente: ${payload.cliente} | Rooms: ${rooms.join(', ')}`,
+        `Cliente conectado: SocketId: ${client.id} | Usuario: ${client.userId} | Cliente: ${client.cliente} | Rooms: ${rooms.join(', ')}`,
       );
 
       // Notificar conexi?n exitosa
       client.emit('connected', {
         message: 'Conectado al sistema de monitoreo',
-        userId: payload.id,
-        cliente: payload.cliente,
+        userId: client.userId,
+        cliente: client.cliente,
         rooms: rooms,
       });
     } catch (error) {

@@ -37,7 +37,7 @@ export class CatEstatusMantenimientoController {
     private readonly catEstatusMantenimientoService: CatEstatusMantenimientoService,
   ) {}
 
-  @Roles(1, 2)
+  @Roles(1) // N-05: catálogo global, solo superadministrador
   @Post()
   @ApiOperation({
     summary: 'Crear un nuevo estatus de mantenimiento',
@@ -150,7 +150,7 @@ export class CatEstatusMantenimientoController {
     return this.catEstatusMantenimientoService.findOne(id);
   }
 
-  @Roles(1, 2)
+  @Roles(1) // N-05: catálogo global, solo superadministrador
   @Patch(':id')
   @ApiOperation({
     summary: 'Actualizar un estatus de mantenimiento',
@@ -196,7 +196,7 @@ export class CatEstatusMantenimientoController {
     );
   }
 
-  @Roles(1, 2)
+  @Roles(1) // N-05: catálogo global, solo superadministrador
   @Delete(':id')
   @ApiOperation({
     summary: 'Eliminar un estatus de mantenimiento',

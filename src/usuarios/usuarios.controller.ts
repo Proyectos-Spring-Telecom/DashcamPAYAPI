@@ -36,6 +36,7 @@ import { UpdateUsuarioOperadorDto } from './dto/update-usuario-operador.dto';
 import { UpdateUsuarioContrasena } from './dto/update-usuario-contrasena.dto';
 import { UpdateUsuarioValidadorDto } from './dto/update-usuario-validador.dto';
 import { Roles } from 'src/guard/roles.decorator';
+import { MULTER_LIMITES } from 'src/common/upload-limits';
 
 @UseGuards(JwtAuthGuard, TenantOwnershipGuard)
 @Roles(1, 2, 3, 11)
@@ -263,7 +264,7 @@ export class UsuariosController {
   @UseInterceptors(
     FileInterceptor('foto', {
       storage: multer.memoryStorage(),
-      limits: { fileSize: 10 * 1024 * 1024 }, // máximo 10 MB
+      limits: MULTER_LIMITES,
       fileFilter: (req, file, cb) => {
         const allowedTypes = ['image/png', 'image/jpeg', 'image/jpg'];
         if (file && !allowedTypes.includes(file.mimetype)) {
