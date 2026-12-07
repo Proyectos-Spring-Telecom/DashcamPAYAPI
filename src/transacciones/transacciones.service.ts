@@ -1,3 +1,4 @@
+import { randomBytes } from 'crypto';
 import { formatFechaDb, nowDb } from 'src/common/clock';
 import {
   BadRequestException,
@@ -20,8 +21,11 @@ import {
 import { SecurityFlags } from 'src/common/security-flags';
 import { assertDateWindow, assertIsoDate } from 'src/common/sql-date';
 import { CreateTransaccioneRecargaDto } from './dto/create-transaccione-recarga.dto';
+import { CreateReservaRecargaDto } from './dto/create-reserva-recarga.dto';
+import { CreateReservaDebitoTarjetaDto } from './dto/create-reserva-debito-tarjeta.dto';
+import { ConfirmarDebitoTarjetaDto } from './dto/confirmar-debito-tarjeta.dto';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, Repository, IsNull } from 'typeorm';
+import { DataSource, EntityManager, Repository, IsNull } from 'typeorm';
 import { TransaccionesRecarga } from 'src/entities/TransaccionesRecarga';
 import { TransaccionesDebito } from 'src/entities/TransaccionesDebito';
 import {
@@ -71,11 +75,20 @@ import { GetTransaccioneDto } from './dto/get-transacciones.dto';
 import { GetHistoricoRecargasDto } from './dto/get-historico-recargas.dto';
 import haversine from 'haversine-distance';
 import { KeyedMutex } from 'src/common/keyed-mutex';
+import { verificarQr } from 'src/common/qr-firma';
 
 class IdempotenciaDuplicadaError extends Error {
   constructor(public readonly clave: string) {
     super('IDEMPOTENTE');
     this.name = 'IdempotenciaDuplicadaError';
+  }
+}
+
+/** T-A1: la evidencia NetPay (orderId/transactionId) ya respalda otra operación. */
+class PagoNetPayYaConsumidoError extends Error {
+  constructor() {
+    super('PAGO_NETPAY_YA_CONSUMIDO');
+    this.name = 'PagoNetPayYaConsumidoError';
   }
 }
 
@@ -89,8 +102,37 @@ class SaldoInsuficienteTxError extends Error {
 /** Reserva de claveIdempotencia de una recarga (tabla ReservasRecarga). */
 interface ReservaRecarga {
   clave: string;
-  estado: 'EN_PROCESO' | 'PENDIENTE_CONCILIAR';
+  estado: 'EN_PROCESO' | 'PENDIENTE_CONCILIAR' | 'CANCELADA' | 'COMPLETADA';
   tokenId?: string;
+  folio?: string;
+  origen?: 'ECOMMERCE' | 'TPV';
+}
+
+interface ReservaRecargaRow {
+  ClaveIdempotencia: string;
+  NumeroSerieMonedero: string;
+  Monto: number | string;
+  Estado: string;
+  Folio: string | null;
+  IdMetodoPago: number | null;
+  NumeroSerieValidador: string | null;
+  Origen: string | null;
+  IdTransaccionRecarga: number | null;
+  IdUsuario?: number | string | null;
+  FechaCreacion: Date | string;
+}
+
+interface ReservaDebitoTarjetaRow {
+  ClaveIdempotencia: string;
+  IdViaje: number | string;
+  NumeroSerieValidador: string;
+  CantidadPasajes: number | string;
+  Monto: number | string;
+  Folio: string | null;
+  Estado: string;
+  IdTransaccionDebito: number | null;
+  IdUsuario?: number | string | null;
+  FechaCreacion: Date | string;
 }
 
 @Injectable()
@@ -198,9 +240,13 @@ export class TransaccionesService implements OnModuleInit, OnModuleDestroy {
 
     for (const tx of vencidas) {
       try {
+        // Débitos TPV no tienen monedero; no aplican al barrido de ABIERTAS.
+        if (!tx.numeroSerieMonedero) {
+          continue;
+        }
         await this.dataSource.transaction(async (manager) => {
           const monedero = await manager.getRepository(Monederos).findOne({
-            where: { numeroSerie: tx.numeroSerieMonedero },
+            where: { numeroSerie: tx.numeroSerieMonedero as string },
           });
           const cobro = Number(tx.cobroMaximo ?? tx.monto ?? 0);
           let cargo = Math.min(
@@ -219,7 +265,7 @@ export class TransaccionesService implements OnModuleInit, OnModuleDestroy {
             );
             if (!descontado) {
               const fresco = await manager.getRepository(Monederos).findOne({
-                where: { numeroSerie: tx.numeroSerieMonedero },
+                where: { numeroSerie: tx.numeroSerieMonedero as string },
               });
               cargo = Math.min(
                 Math.max(cobro, 0),
@@ -913,12 +959,880 @@ export class TransaccionesService implements OnModuleInit, OnModuleDestroy {
   // ========================================
   // Recarga con la claveIdempotencia reservada antes de cobrar (R3 / V2-15)
   // ========================================
+
+  /** Folio alfanumérico ≤ 20 para SaleRequest de NetPay TPV. */
+  private generarFolioReserva(prefijo: 'R' | 'P' = 'R'): string {
+    const stamp = Date.now().toString(36).toUpperCase().slice(-8);
+    const rnd = randomBytes(3).toString('hex').toUpperCase();
+    return `${prefijo}${stamp}${rnd}`.slice(0, 20);
+  }
+
+  /**
+   * Viaje del validador + tarifa activa. Para reserva exige viaje abierto;
+   * para confirmación permite viaje ya cerrado si la reserva era válida.
+   */
+  private async resolverViajeTarifaFija(params: {
+    idViaje: number;
+    numeroSerieValidador: string;
+    cliente: number;
+    exigirViajeAbierto: boolean;
+  }): Promise<{
+    idViaje: number;
+    idCliente: number;
+    tarifaBase: number;
+    tipoTarifa: number;
+  }> {
+    const rows: Array<{
+      idViaje: number;
+      idCliente: number;
+      tarifaBase: number | string;
+      tipoTarifa: number | string;
+      fin: Date | string | null;
+      estatusViaje: number;
+      estadoActual: number | null;
+      estatusTurno: number;
+    }> = await this.transaccionesdebitoRepository.query(
+      `
+      SELECT
+        vi.Id AS idViaje,
+        vi.IdCliente AS idCliente,
+        vi.Fin AS fin,
+        vi.Estatus AS estatusViaje,
+        vi.EstadoActual AS estadoActual,
+        t.Estatus AS estatusTurno,
+        ta.TarifaBase AS tarifaBase,
+        ta.TipoTarifa AS tipoTarifa
+      FROM Viajes vi
+      INNER JOIN Turnos t ON t.Id = vi.IdTurno
+      INNER JOIN Instalaciones i ON i.Id = t.IdInstalacion
+      INNER JOIN Validadores v ON v.Id = i.IdValidador
+      INNER JOIN Tarifas ta ON ta.IdVariante = vi.IdVariante AND ta.Estatus = 1
+      WHERE vi.Id = ?
+        AND v.NumeroSerie = ?
+      LIMIT 1
+      `,
+      [params.idViaje, params.numeroSerieValidador.trim()],
+    );
+    const row = rows?.[0];
+    if (!row) {
+      throw new BadRequestException(
+        'El viaje no pertenece a ese validador o no tiene tarifa activa.',
+      );
+    }
+    await this.assertMonederoEnTenant(Number(row.idCliente), params.cliente);
+    if (Number(row.estatusTurno) !== 1) {
+      throw new BadRequestException('El turno del validador no está activo.');
+    }
+    if (params.exigirViajeAbierto) {
+      if (
+        Number(row.estatusViaje) !== 1 ||
+        row.fin != null ||
+        (row.estadoActual != null && Number(row.estadoActual) !== 1)
+      ) {
+        throw new BadRequestException('El viaje no está activo.');
+      }
+    }
+    const tipoTarifa = Number(row.tipoTarifa);
+    if (tipoTarifa !== EnumTipoTarifa.FIJA) {
+      throw new BadRequestException(
+        'El cobro con tarjeta solo aplica a rutas de tarifa fija',
+      );
+    }
+    const tarifaBase = Number(Number(row.tarifaBase).toFixed(2));
+    if (!(tarifaBase > 0)) {
+      throw new BadRequestException('La tarifa base de la variante no es válida.');
+    }
+    return {
+      idViaje: Number(row.idViaje),
+      idCliente: Number(row.idCliente),
+      tarifaBase,
+      tipoTarifa,
+    };
+  }
+
+  private minutosReservaStale(): number {
+    const staleRaw = Number(process.env.RESERVA_STALE_MINUTES ?? 15);
+    return Number.isFinite(staleRaw) && staleRaw > 0
+      ? Math.floor(staleRaw)
+      : 15;
+  }
+
+  /**
+   * T-B5: una reserva TPV pertenece al usuario que la creó. Operador (3) y
+   * rol 11 solo operan sus propias reservas; administración (1/2) puede operar
+   * cualquiera del tenant. 404 para no revelar reservas ajenas.
+   */
+  private assertReservaDelActor(
+    idUsuarioReserva: number | string | null | undefined,
+    idUser: number,
+    rol: number,
+  ): void {
+    if ([1, 2].includes(Number(rol))) return;
+    if (
+      idUsuarioReserva == null ||
+      Number(idUsuarioReserva) !== Number(idUser)
+    ) {
+      throw new NotFoundException('Reserva no encontrada.');
+    }
+  }
+
+  /**
+   * T-A1: registra la evidencia NetPay como consumida dentro de la misma
+   * transacción que la operación. Duplicado → PagoNetPayYaConsumidoError.
+   */
+  private async registrarPagoNetPayConsumido(
+    manager: EntityManager,
+    datos: {
+      origen: 'RECARGA_TPV' | 'DEBITO_TPV';
+      orderId: string;
+      transactionId?: string | null;
+      folio?: string | null;
+      idTransaccion: number;
+      clave: string;
+      monto: number;
+      idUser: number;
+    },
+  ): Promise<void> {
+    try {
+      await manager.query(
+        `INSERT INTO PagosNetPayConsumidos
+           (Origen, OrderId, TransactionId, Folio, IdTransaccion,
+            ClaveIdempotencia, Monto, IdUsuario)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          datos.origen,
+          datos.orderId.trim(),
+          datos.transactionId?.trim() || null,
+          datos.folio ?? null,
+          datos.idTransaccion,
+          datos.clave,
+          datos.monto,
+          datos.idUser,
+        ],
+      );
+    } catch (error) {
+      if (error?.code === 'ER_DUP_ENTRY' || error?.errno === 1062) {
+        throw new PagoNetPayYaConsumidoError();
+      }
+      throw error;
+    }
+  }
+
+  /** T-C1: el cobro con tarjeta en terminal requiere TPV_CARD_ENABLED=true. */
+  private assertTpvHabilitado(): void {
+    if (!SecurityFlags.tpvCardEnabled()) {
+      throw new ForbiddenException(
+        'El pago con tarjeta en terminal no está habilitado.',
+      );
+    }
+  }
+
+  /**
+   * Paso 1 del cobro presencial: reserva antes de SaleRequest en la TPV.
+   * No cobra ni abona; solo valida monedero/tope/validador y crea EN_PROCESO.
+   */
+  async crearReservaRecargaTerminal(
+    dto: CreateReservaRecargaDto,
+    idUser: number,
+    rol: number,
+    cliente: number,
+  ): Promise<{
+    data: {
+      claveIdempotencia: string;
+      folio: string;
+      monto: number;
+      expiraEn: string;
+    };
+  }> {
+    this.assertTpvHabilitado();
+    if (Number(dto.idMetodoPago) !== EnumMetodoPago.TARJETA_TERMINAL) {
+      throw new BadRequestException(
+        'La reserva de terminal requiere idMetodoPago = 5.',
+      );
+    }
+    if (![1, 2, 3, 11].includes(Number(rol))) {
+      throw new ForbiddenException(
+        'Solo caja, administración o validador pueden reservar recarga en terminal.',
+      );
+    }
+
+    const clave = dto.claveIdempotencia.trim();
+    const monto = Number(Number(dto.monto).toFixed(2));
+    const tope = Number(process.env.RECARGA_MONTO_MAX ?? 10000);
+    if (!(monto > 0) || monto > tope) {
+      throw new BadRequestException(
+        `El monto debe ser mayor a 0 y no exceder ${tope}.`,
+      );
+    }
+
+    // T-B2: tenant del monedero ANTES de cualquier respuesta idempotente.
+    const monedero = await this.monederosService.findOneMonederoBySerie(
+      dto.numeroSerieMonedero,
+    );
+    await this.assertMonederoEnTenant(Number(monedero.data.idCliente), cliente);
+
+    const existentes: ReservaRecargaRow[] =
+      await this.transaccionesrecargaRepository.query(
+        `SELECT * FROM ReservasRecarga WHERE ClaveIdempotencia = ? LIMIT 1`,
+        [clave],
+      );
+    if (existentes?.[0]) {
+      const prev = existentes[0];
+      this.assertReservaDelActor(prev.IdUsuario, idUser, rol);
+      if (prev.Estado === 'CANCELADA') {
+        throw new ConflictException(
+          'Esa claveIdempotencia ya fue cancelada. Usa una nueva.',
+        );
+      }
+      if (
+        prev.NumeroSerieMonedero !== dto.numeroSerieMonedero ||
+        Number(prev.Monto) !== monto
+      ) {
+        throw new ConflictException(
+          'La claveIdempotencia ya se usó para otra reserva.',
+        );
+      }
+      if (prev.Estado === 'COMPLETADA' && prev.IdTransaccionRecarga) {
+        // Idempotente: la app puede reconsultar folio tras un confirm previo.
+        const creacion = new Date(prev.FechaCreacion);
+        const expira = new Date(
+          creacion.getTime() + this.minutosReservaStale() * 60_000,
+        );
+        return {
+          data: {
+            claveIdempotencia: clave,
+            folio: prev.Folio || '',
+            monto,
+            expiraEn: expira.toISOString(),
+          },
+        };
+      }
+      if (prev.Estado === 'EN_PROCESO' || prev.Estado === 'PENDIENTE_CONCILIAR') {
+        const creacion = new Date(prev.FechaCreacion);
+        const expira = new Date(
+          creacion.getTime() + this.minutosReservaStale() * 60_000,
+        );
+        return {
+          data: {
+            claveIdempotencia: clave,
+            folio: prev.Folio || '',
+            monto,
+            expiraEn: expira.toISOString(),
+          },
+        };
+      }
+    }
+
+    if (Number(monedero.data.estatus) !== 1) {
+      throw new BadRequestException('El monedero no está activo.');
+    }
+
+    const validador = await this.validadorRepository.findOne({
+      where: { numeroSerie: dto.numeroSerieValidador.trim() },
+    });
+    if (
+      !validador ||
+      Number(validador.estatus) !== 1 ||
+      Number(validador.idCliente) !== Number(monedero.data.idCliente)
+    ) {
+      throw new BadRequestException('Validador no válido para este monedero.');
+    }
+    await this.assertMonederoEnTenant(Number(validador.idCliente), cliente);
+
+    let folio = this.generarFolioReserva();
+    for (let intento = 0; intento < 5; intento++) {
+      const insert: { affectedRows?: number } =
+        await this.transaccionesrecargaRepository.query(
+          `INSERT IGNORE INTO ReservasRecarga
+             (ClaveIdempotencia, NumeroSerieMonedero, Monto, IdUsuario, Estado,
+              Folio, IdMetodoPago, NumeroSerieValidador, Origen)
+           VALUES (?, ?, ?, ?, 'EN_PROCESO', ?, ?, ?, 'TPV')`,
+          [
+            clave,
+            dto.numeroSerieMonedero,
+            monto,
+            idUser,
+            folio,
+            EnumMetodoPago.TARJETA_TERMINAL,
+            dto.numeroSerieValidador.trim(),
+          ],
+        );
+      if (Number(insert?.affectedRows ?? 0) === 1) {
+        const expira = new Date(
+          Date.now() + this.minutosReservaStale() * 60_000,
+        );
+        return {
+          data: {
+            claveIdempotencia: clave,
+            folio,
+            monto,
+            expiraEn: expira.toISOString(),
+          },
+        };
+      }
+      // Colisión de clave o de folio: si la clave ya existe, respuesta idempotente.
+      const otraVez: ReservaRecargaRow[] =
+        await this.transaccionesrecargaRepository.query(
+          `SELECT * FROM ReservasRecarga WHERE ClaveIdempotencia = ? LIMIT 1`,
+          [clave],
+        );
+      if (otraVez?.[0]) {
+        const prev = otraVez[0];
+        this.assertReservaDelActor(prev.IdUsuario, idUser, rol);
+        if (
+          prev.NumeroSerieMonedero !== dto.numeroSerieMonedero ||
+          Number(prev.Monto) !== monto
+        ) {
+          throw new ConflictException(
+            'La claveIdempotencia ya se usó para otra reserva.',
+          );
+        }
+        const creacion = new Date(prev.FechaCreacion);
+        const expira = new Date(
+          creacion.getTime() + this.minutosReservaStale() * 60_000,
+        );
+        return {
+          data: {
+            claveIdempotencia: clave,
+            folio: prev.Folio || '',
+            monto,
+            expiraEn: expira.toISOString(),
+          },
+        };
+      }
+      folio = this.generarFolioReserva();
+    }
+    throw new InternalServerErrorException(
+      'No se pudo generar la reserva de recarga.',
+    );
+  }
+
+  async cancelarReservaRecarga(
+    claveIdempotencia: string,
+    idUser: number,
+    cliente: number,
+  ): Promise<{ status: string; message: string }> {
+    const clave = String(claveIdempotencia ?? '').trim();
+    const rows: ReservaRecargaRow[] =
+      await this.transaccionesrecargaRepository.query(
+        `SELECT * FROM ReservasRecarga WHERE ClaveIdempotencia = ? LIMIT 1`,
+        [clave],
+      );
+    const reserva = rows?.[0];
+    if (!reserva) {
+      throw new NotFoundException('Reserva no encontrada.');
+    }
+    if (reserva.Estado === 'COMPLETADA') {
+      throw new ConflictException(
+        'La reserva ya está completada y no se puede cancelar.',
+      );
+    }
+    if (reserva.Estado === 'CANCELADA') {
+      return { status: 'success', message: 'Reserva ya cancelada' };
+    }
+
+    const monedero = await this.monederosService.findOneMonederoBySerie(
+      reserva.NumeroSerieMonedero,
+    );
+    await this.assertMonederoEnTenant(Number(monedero.data.idCliente), cliente);
+
+    await this.transaccionesrecargaRepository.query(
+      `UPDATE ReservasRecarga SET Estado = 'CANCELADA'
+        WHERE ClaveIdempotencia = ?
+          AND Estado IN ('EN_PROCESO','PENDIENTE_CONCILIAR')`,
+      [clave],
+    );
+
+    await this.bitacoraLogger.logToBitacora(
+      'Transacciones',
+      `Reserva de recarga cancelada ${clave}`,
+      'UPDATE',
+      { claveIdempotencia: clave, folio: reserva.Folio },
+      idUser,
+      EnumModulos.TRANSACCIONES,
+      EstatusEnumBitcora.SUCCESS,
+    );
+
+    return { status: 'success', message: 'Reserva cancelada' };
+  }
+
+  // ========================================
+  // Cobro de pasaje con tarjeta presencial (TPV)
+  // ========================================
+
+  async crearReservaDebitoTarjeta(
+    dto: CreateReservaDebitoTarjetaDto,
+    idUser: number,
+    rol: number,
+    cliente: number,
+  ): Promise<{
+    data: {
+      claveIdempotencia: string;
+      folio: string;
+      monto: number;
+      expiraEn: string;
+    };
+  }> {
+    this.assertTpvHabilitado();
+    if (Number(dto.idMetodoPago) !== EnumMetodoPago.TARJETA_TERMINAL) {
+      throw new BadRequestException(
+        'La reserva de pasaje con tarjeta requiere idMetodoPago = 5.',
+      );
+    }
+    if (![1, 2, 3, 11].includes(Number(rol))) {
+      throw new ForbiddenException(
+        'Solo caja, administración o validador pueden cobrar pasaje con tarjeta.',
+      );
+    }
+
+    const clave = dto.claveIdempotencia.trim();
+    const cantidad = Math.floor(Number(dto.cantidadPasajes));
+    if (!Number.isInteger(cantidad) || cantidad < 1 || cantidad > 10) {
+      throw new BadRequestException(
+        'cantidadPasajes debe ser un entero entre 1 y 10.',
+      );
+    }
+
+    const existentes: ReservaDebitoTarjetaRow[] =
+      await this.transaccionesdebitoRepository.query(
+        `SELECT * FROM ReservasDebitoTarjeta WHERE ClaveIdempotencia = ? LIMIT 1`,
+        [clave],
+      );
+    if (existentes?.[0]) {
+      const prev = existentes[0];
+      // T-B2/T-B5: tenant y dueño antes de responder con datos de la reserva.
+      await this.resolverViajeTarifaFija({
+        idViaje: Number(prev.IdViaje),
+        numeroSerieValidador: prev.NumeroSerieValidador,
+        cliente,
+        exigirViajeAbierto: false,
+      });
+      this.assertReservaDelActor(prev.IdUsuario, idUser, rol);
+      if (prev.Estado === 'CANCELADA') {
+        throw new ConflictException(
+          'Esa claveIdempotencia ya fue cancelada. Usa una nueva.',
+        );
+      }
+      if (
+        Number(prev.IdViaje) !== Number(dto.idViaje) ||
+        Number(prev.CantidadPasajes) !== cantidad ||
+        prev.NumeroSerieValidador !== dto.numeroSerieValidador.trim()
+      ) {
+        throw new ConflictException(
+          'La claveIdempotencia ya se usó para otra reserva de pasaje.',
+        );
+      }
+      const creacion = new Date(prev.FechaCreacion);
+      const expira = new Date(
+        creacion.getTime() + this.minutosReservaStale() * 60_000,
+      );
+      return {
+        data: {
+          claveIdempotencia: clave,
+          folio: prev.Folio || '',
+          monto: Number(prev.Monto),
+          expiraEn: expira.toISOString(),
+        },
+      };
+    }
+
+    const viaje = await this.resolverViajeTarifaFija({
+      idViaje: Number(dto.idViaje),
+      numeroSerieValidador: dto.numeroSerieValidador,
+      cliente,
+      exigirViajeAbierto: true,
+    });
+    const monto = Number((viaje.tarifaBase * cantidad).toFixed(2));
+
+    let folio = this.generarFolioReserva('P');
+    for (let intento = 0; intento < 5; intento++) {
+      const insert: { affectedRows?: number } =
+        await this.transaccionesdebitoRepository.query(
+          `INSERT IGNORE INTO ReservasDebitoTarjeta
+             (ClaveIdempotencia, IdViaje, NumeroSerieValidador, CantidadPasajes,
+              Monto, IdUsuario, IdMetodoPago, Folio, Estado)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'EN_PROCESO')`,
+          [
+            clave,
+            viaje.idViaje,
+            dto.numeroSerieValidador.trim(),
+            cantidad,
+            monto,
+            idUser,
+            EnumMetodoPago.TARJETA_TERMINAL,
+            folio,
+          ],
+        );
+      if (Number(insert?.affectedRows ?? 0) === 1) {
+        const expira = new Date(
+          Date.now() + this.minutosReservaStale() * 60_000,
+        );
+        return {
+          data: {
+            claveIdempotencia: clave,
+            folio,
+            monto,
+            expiraEn: expira.toISOString(),
+          },
+        };
+      }
+      const otraVez: ReservaDebitoTarjetaRow[] =
+        await this.transaccionesdebitoRepository.query(
+          `SELECT * FROM ReservasDebitoTarjeta WHERE ClaveIdempotencia = ? LIMIT 1`,
+          [clave],
+        );
+      if (otraVez?.[0]) {
+        const prev = otraVez[0];
+        this.assertReservaDelActor(prev.IdUsuario, idUser, rol);
+        if (
+          Number(prev.IdViaje) !== Number(viaje.idViaje) ||
+          Number(prev.CantidadPasajes) !== cantidad ||
+          prev.NumeroSerieValidador !== dto.numeroSerieValidador.trim()
+        ) {
+          throw new ConflictException(
+            'La claveIdempotencia ya se usó para otra reserva de pasaje.',
+          );
+        }
+        const creacion = new Date(prev.FechaCreacion);
+        const expira = new Date(
+          creacion.getTime() + this.minutosReservaStale() * 60_000,
+        );
+        return {
+          data: {
+            claveIdempotencia: clave,
+            folio: prev.Folio || '',
+            monto: Number(prev.Monto),
+            expiraEn: expira.toISOString(),
+          },
+        };
+      }
+      folio = this.generarFolioReserva('P');
+    }
+    throw new InternalServerErrorException(
+      'No se pudo generar la reserva de pasaje con tarjeta.',
+    );
+  }
+
+  async cancelarReservaDebitoTarjeta(
+    claveIdempotencia: string,
+    idUser: number,
+    cliente: number,
+  ): Promise<{ status: string; message: string }> {
+    const clave = String(claveIdempotencia ?? '').trim();
+    const rows: ReservaDebitoTarjetaRow[] =
+      await this.transaccionesdebitoRepository.query(
+        `SELECT * FROM ReservasDebitoTarjeta WHERE ClaveIdempotencia = ? LIMIT 1`,
+        [clave],
+      );
+    const reserva = rows?.[0];
+    if (!reserva) {
+      throw new NotFoundException('Reserva no encontrada.');
+    }
+    if (reserva.Estado === 'COMPLETADA') {
+      throw new ConflictException(
+        'La reserva ya está completada y no se puede cancelar.',
+      );
+    }
+    if (reserva.Estado === 'CANCELADA') {
+      return { status: 'success', message: 'Reserva ya cancelada' };
+    }
+
+    await this.resolverViajeTarifaFija({
+      idViaje: Number(reserva.IdViaje),
+      numeroSerieValidador: reserva.NumeroSerieValidador,
+      cliente,
+      exigirViajeAbierto: false,
+    });
+
+    await this.transaccionesdebitoRepository.query(
+      `UPDATE ReservasDebitoTarjeta SET Estado = 'CANCELADA'
+        WHERE ClaveIdempotencia = ?
+          AND Estado IN ('EN_PROCESO','PENDIENTE_CONCILIAR')`,
+      [clave],
+    );
+
+    await this.bitacoraLogger.logToBitacora(
+      'Transacciones',
+      `Reserva de pasaje con tarjeta cancelada ${clave}`,
+      'UPDATE',
+      { claveIdempotencia: clave, folio: reserva.Folio },
+      idUser,
+      EnumModulos.TRANSACCIONES,
+      EstatusEnumBitcora.SUCCESS,
+    );
+
+    return { status: 'success', message: 'Reserva cancelada' };
+  }
+
+  async confirmarDebitoTarjeta(
+    dto: ConfirmarDebitoTarjetaDto,
+    idUser: number,
+    rol: number,
+    cliente: number,
+  ): Promise<ApiCrudResponse> {
+    this.assertTpvHabilitado();
+    if (Number(dto.idMetodoPago) !== EnumMetodoPago.TARJETA_TERMINAL) {
+      throw new BadRequestException(
+        'El cobro de pasaje con tarjeta requiere idMetodoPago = 5.',
+      );
+    }
+    if (![1, 2, 3, 11].includes(Number(rol))) {
+      throw new ForbiddenException(
+        'Solo caja, administración o validador pueden confirmar pasaje con tarjeta.',
+      );
+    }
+    if (!dto.pagoTerminal) {
+      throw new BadRequestException('pagoTerminal es obligatorio.');
+    }
+
+    const clave = dto.claveIdempotencia.trim();
+    const cantidad = Math.floor(Number(dto.cantidadPasajes));
+
+    // T-B2: tenant del viaje ANTES de cualquier respuesta idempotente.
+    // La reserva ya validó viaje/tarifa fija; se acepta aunque el viaje se
+    // haya cerrado.
+    await this.resolverViajeTarifaFija({
+      idViaje: Number(dto.idViaje),
+      numeroSerieValidador: dto.numeroSerieValidador,
+      cliente,
+      exigirViajeAbierto: false,
+    });
+
+    const previa = await this.transaccionesdebitoRepository.findOne({
+      where: { claveIdempotencia: clave },
+      order: { id: 'ASC' },
+    });
+    if (previa) {
+      if (Number(previa.idViaje) !== Number(dto.idViaje)) {
+        throw new ConflictException(
+          'La claveIdempotencia ya se usó para otro cobro.',
+        );
+      }
+      return {
+        status: 'success',
+        message: 'Pasaje cobrado con tarjeta',
+        data: {
+          id: Number(previa.id),
+          nombre: 'TARJETA',
+          monto: Number(previa.monto),
+          cantidadPasajes: Number(previa.cantidadPasajes ?? cantidad),
+        },
+      };
+    }
+
+    const rows: ReservaDebitoTarjetaRow[] =
+      await this.transaccionesdebitoRepository.query(
+        `SELECT * FROM ReservasDebitoTarjeta WHERE ClaveIdempotencia = ? LIMIT 1`,
+        [clave],
+      );
+    const reserva = rows?.[0];
+    if (!reserva) {
+      throw new BadRequestException(
+        'No hay reserva EN_PROCESO. Llama primero a /debito/tarjeta/reserva.',
+      );
+    }
+    this.assertReservaDelActor(reserva.IdUsuario, idUser, rol);
+    if (reserva.Estado === 'CANCELADA') {
+      throw new ConflictException('La reserva fue cancelada.');
+    }
+    if (reserva.Estado === 'COMPLETADA' && reserva.IdTransaccionDebito) {
+      const ya = await this.transaccionesdebitoRepository.findOne({
+        where: { id: Number(reserva.IdTransaccionDebito) },
+      });
+      if (ya) {
+        return {
+          status: 'success',
+          message: 'Pasaje cobrado con tarjeta',
+          data: {
+            id: Number(ya.id),
+            nombre: 'TARJETA',
+            monto: Number(ya.monto),
+            cantidadPasajes: Number(ya.cantidadPasajes ?? cantidad),
+          },
+        };
+      }
+    }
+    if (reserva.Estado !== 'EN_PROCESO') {
+      throw new ConflictException(
+        `La reserva está en estado ${reserva.Estado} y no se puede confirmar.`,
+      );
+    }
+    if (Number(reserva.IdViaje) !== Number(dto.idViaje)) {
+      throw new ConflictException('El viaje no coincide con la reserva.');
+    }
+    if (Number(reserva.CantidadPasajes) !== cantidad) {
+      throw new ConflictException(
+        'cantidadPasajes no coincide con la reserva.',
+      );
+    }
+    if (reserva.NumeroSerieValidador !== dto.numeroSerieValidador.trim()) {
+      throw new ConflictException(
+        'El validador no coincide con la reserva.',
+      );
+    }
+    if (Number(reserva.Monto) !== Number(dto.monto)) {
+      throw new ConflictException('El monto no coincide con la reserva.');
+    }
+    if (!reserva.Folio || reserva.Folio !== dto.pagoTerminal.folio) {
+      throw new BadRequestException(
+        'El folio de pagoTerminal no coincide con la reserva.',
+      );
+    }
+    if (Number(dto.pagoTerminal.montoCobrado) !== Number(dto.monto)) {
+      throw new BadRequestException(
+        'pagoTerminal.montoCobrado debe ser igual al monto.',
+      );
+    }
+
+    const pago = dto.pagoTerminal;
+    const ahora = nowDb();
+    const lat = dto.latitud != null ? Number(dto.latitud) : null;
+    const lon = dto.longitud != null ? Number(dto.longitud) : null;
+    const monto = Number(Number(dto.monto).toFixed(2));
+
+    const guardada = await this.dataSource.transaction(async (manager) => {
+      const debito = manager.create(TransaccionesDebito, {
+        idTipoTransaccion: EnumTipoTransaccion.DEBITO,
+        monto,
+        controlTransaccion: EnumControlTransacciones.PAGADO,
+        latitudInicial: lat,
+        longitudInicial: lon,
+        latitudFinal: lat,
+        longitudFinal: lon,
+        fechaHoraInicio: ahora,
+        fechaHoraFinal: ahora,
+        numeroSerieMonedero: null,
+        numeroSerieValidador: dto.numeroSerieValidador.trim(),
+        idViaje: Number(dto.idViaje),
+        esQR: 0,
+        esMultiple: cantidad > 1 ? 1 : 0,
+        cantidadPasajes: cantidad,
+        claveIdempotencia: clave,
+        idMetodoPago: EnumMetodoPago.TARJETA_TERMINAL,
+        orderIdNetPay: pago.orderId || null,
+        transactionIdNetPay: pago.transactionId || null,
+        authCodeNetPay: pago.authCode || null,
+        rrnNetPay: pago.rrn || null,
+        naturalezaTarjeta: pago.naturalezaTarjeta || null,
+        bin: pago.bin || null,
+        ultimos4: pago.ultimos4 || null,
+        folioNetPay: pago.folio || null,
+        marcaTarjeta: pago.marca || null,
+        storeIdNetPay: pago.storeId || null,
+        afiliacionNetPay: pago.afiliacion || null,
+        terminalNetPay: pago.terminal || null,
+      });
+      let saved: TransaccionesDebito;
+      try {
+        saved = await manager.save(debito);
+      } catch (error) {
+        if (error?.code === 'ER_DUP_ENTRY' || error?.errno === 1062) {
+          throw new IdempotenciaDuplicadaError(clave);
+        }
+        throw error;
+      }
+      await manager.getRepository(HistoricoTransaccionesDebito).save({
+        idTransaccionOrigen: Number(saved.id),
+        idTipoTransaccion: saved.idTipoTransaccion,
+        controlTransaccion: saved.controlTransaccion,
+        monto: saved.monto,
+        latitudInicial: saved.latitudInicial,
+        longitudInicial: saved.longitudInicial,
+        fechaHoraInicio: saved.fechaHoraInicio,
+        latitudFinal: saved.latitudFinal,
+        longitudFinal: saved.longitudFinal,
+        fechaHoraFinal: saved.fechaHoraFinal,
+        numeroSerieMonedero: saved.numeroSerieMonedero,
+        numeroSerieValidador: saved.numeroSerieValidador,
+        idViaje: saved.idViaje,
+        esQR: saved.esQR,
+        cobroMaximo: saved.cobroMaximo,
+      });
+      // T-A1: la misma aprobación NetPay no respalda dos cobros.
+      await this.registrarPagoNetPayConsumido(manager, {
+        origen: 'DEBITO_TPV',
+        orderId: pago.orderId,
+        transactionId: pago.transactionId,
+        folio: pago.folio,
+        idTransaccion: Number(saved.id),
+        clave,
+        monto,
+        idUser,
+      });
+      const upd: { affectedRows?: number } = await manager.query(
+        `UPDATE ReservasDebitoTarjeta
+            SET Estado = 'COMPLETADA', IdTransaccionDebito = ?
+          WHERE ClaveIdempotencia = ? AND Estado = 'EN_PROCESO'`,
+        [Number(saved.id), clave],
+      );
+      if (Number(upd?.affectedRows ?? 0) !== 1) {
+        // Otra petición canceló o completó la reserva en paralelo.
+        throw new ConflictException(
+          'La reserva cambió de estado y no se puede confirmar.',
+        );
+      }
+      return saved;
+    }).catch(async (error) => {
+      if (error instanceof PagoNetPayYaConsumidoError) {
+        throw new ConflictException(
+          'La evidencia de pago ya fue utilizada en otra operación.',
+        );
+      }
+      if (error instanceof IdempotenciaDuplicadaError) {
+        const dup = await this.transaccionesdebitoRepository.findOne({
+          where: { claveIdempotencia: clave },
+        });
+        if (dup) return dup;
+      }
+      throw error;
+    });
+
+    await this.bitacoraLogger.logToBitacora(
+      'Transacciones',
+      `Pasaje cobrado con tarjeta ID ${guardada.id}`,
+      'CREATE',
+      {
+        id: Number(guardada.id),
+        idViaje: Number(dto.idViaje),
+        monto,
+        cantidadPasajes: cantidad,
+        folio: pago.folio,
+      },
+      idUser,
+      EnumModulos.TRANSACCIONES,
+      EstatusEnumBitcora.SUCCESS,
+    );
+
+    return {
+      status: 'success',
+      message: 'Pasaje cobrado con tarjeta',
+      data: {
+        id: Number(guardada.id),
+        nombre: 'TARJETA',
+        monto,
+        cantidadPasajes: cantidad,
+      },
+    };
+  }
+
   async createTransaccionRecarga(
     createTransaccioneRecargaDto: CreateTransaccioneRecargaDto,
     idUser: number,
     rol = 0,
     cliente = 0,
   ): Promise<ApiCrudResponse> {
+    if (
+      Number(createTransaccioneRecargaDto.idMetodoPago) ===
+      EnumMetodoPago.TARJETA_TERMINAL
+    ) {
+      return this.confirmarRecargaTerminal(
+        createTransaccioneRecargaDto,
+        idUser,
+        rol,
+        cliente,
+      );
+    }
+
     const clave =
       createTransaccioneRecargaDto.claveIdempotencia?.trim() || null;
     if (!clave) {
@@ -941,8 +1855,8 @@ export class TransaccionesService implements OnModuleInit, OnModuleDestroy {
     const insert: { affectedRows?: number } =
       await this.transaccionesrecargaRepository.query(
         `INSERT IGNORE INTO ReservasRecarga
-           (ClaveIdempotencia, NumeroSerieMonedero, Monto, IdUsuario, Estado)
-         VALUES (?, ?, ?, ?, 'EN_PROCESO')`,
+           (ClaveIdempotencia, NumeroSerieMonedero, Monto, IdUsuario, Estado, Origen)
+         VALUES (?, ?, ?, ?, 'EN_PROCESO', 'ECOMMERCE')`,
         [
           clave,
           createTransaccioneRecargaDto.numeroSerieMonedero,
@@ -961,7 +1875,11 @@ export class TransaccionesService implements OnModuleInit, OnModuleDestroy {
       );
     }
 
-    const reserva: ReservaRecarga = { clave, estado: 'EN_PROCESO' };
+    const reserva: ReservaRecarga = {
+      clave,
+      estado: 'EN_PROCESO',
+      origen: 'ECOMMERCE',
+    };
     try {
       const result = await this.procesarRecarga(
         createTransaccioneRecargaDto,
@@ -994,6 +1912,121 @@ export class TransaccionesService implements OnModuleInit, OnModuleDestroy {
       }
       throw error;
     }
+  }
+
+  /**
+   * Paso 3 del cobro presencial: confirma abono con evidencia TPV.
+   * No llama a NetPay e-commerce.
+   */
+  private async confirmarRecargaTerminal(
+    dto: CreateTransaccioneRecargaDto,
+    idUser: number,
+    rol: number,
+    cliente: number,
+  ): Promise<ApiCrudResponse> {
+    this.assertTpvHabilitado();
+    const clave = dto.claveIdempotencia?.trim();
+    if (!clave) {
+      throw new BadRequestException(
+        'claveIdempotencia es obligatoria para recarga en terminal.',
+      );
+    }
+    if (!dto.pagoTerminal) {
+      throw new BadRequestException(
+        'pagoTerminal es obligatorio cuando idMetodoPago es 5.',
+      );
+    }
+    if (![1, 2, 3, 11].includes(Number(rol))) {
+      throw new ForbiddenException(
+        'Solo caja, administración o validador pueden confirmar recarga en terminal.',
+      );
+    }
+
+    // T-B2: tenant del monedero ANTES de cualquier respuesta idempotente
+    // (la respuesta incluye el saldo).
+    const monedero = await this.monederosService.findOneMonederoBySerie(
+      dto.numeroSerieMonedero,
+    );
+    await this.assertMonederoEnTenant(Number(monedero.data.idCliente), cliente);
+
+    const previa = await this.recargaPorClave(clave, dto);
+    if (previa) {
+      return {
+        status: previa.status,
+        message: previa.message,
+        data: {
+          id: Number(previa.data?.id),
+          nombre: previa.data?.nombre || dto.numeroSerieMonedero,
+          saldo: Number(monedero.data.saldo),
+        },
+      };
+    }
+
+    const rows: ReservaRecargaRow[] =
+      await this.transaccionesrecargaRepository.query(
+        `SELECT * FROM ReservasRecarga WHERE ClaveIdempotencia = ? LIMIT 1`,
+        [clave],
+      );
+    const reservaRow = rows?.[0];
+    if (!reservaRow) {
+      throw new BadRequestException(
+        'No hay reserva EN_PROCESO para esa claveIdempotencia. Llama primero a /recarga/reserva.',
+      );
+    }
+    this.assertReservaDelActor(reservaRow.IdUsuario, idUser, rol);
+    if (reservaRow.Estado === 'CANCELADA') {
+      throw new ConflictException('La reserva fue cancelada.');
+    }
+    if (reservaRow.Estado === 'COMPLETADA' && reservaRow.IdTransaccionRecarga) {
+      return this.recargaPorClave(clave, dto).then(
+        (r) =>
+          r ??
+          Promise.reject(
+            new ConflictException('La reserva ya está completada.'),
+          ),
+      );
+    }
+    if (reservaRow.Estado !== 'EN_PROCESO') {
+      throw new ConflictException(
+        `La reserva está en estado ${reservaRow.Estado} y no se puede confirmar.`,
+      );
+    }
+    if (reservaRow.NumeroSerieMonedero !== dto.numeroSerieMonedero) {
+      throw new ConflictException(
+        'El monedero no coincide con la reserva.',
+      );
+    }
+    // T-B4: el validador de la confirmación debe ser el de la reserva.
+    if (
+      (reservaRow.NumeroSerieValidador ?? '') !==
+      (dto.numeroSerieValidador ?? '').trim()
+    ) {
+      throw new ConflictException('El validador no coincide con la reserva.');
+    }
+    if (Number(reservaRow.Monto) !== Number(dto.monto)) {
+      throw new ConflictException('El monto no coincide con la reserva.');
+    }
+    if (!reservaRow.Folio || reservaRow.Folio !== dto.pagoTerminal.folio) {
+      throw new BadRequestException(
+        'El folio de pagoTerminal no coincide con la reserva.',
+      );
+    }
+    if (Number(dto.pagoTerminal.montoCobrado) !== Number(dto.monto)) {
+      throw new BadRequestException(
+        'pagoTerminal.montoCobrado debe ser igual al monto de la recarga.',
+      );
+    }
+
+    const reserva: ReservaRecarga = {
+      clave,
+      estado: 'EN_PROCESO',
+      folio: reservaRow.Folio,
+      origen: 'TPV',
+    };
+
+    // T-B3: procesarRecarga marca la reserva COMPLETADA dentro de la misma
+    // transacción que el abono y registra la evidencia NetPay (T-A1).
+    return this.procesarRecarga(dto, idUser, rol, cliente, reserva);
   }
 
   /**
@@ -1120,9 +2153,10 @@ export class TransaccionesService implements OnModuleInit, OnModuleDestroy {
           continue;
         }
 
-        // 3) EN_PROCESO vencida sin token ni recarga: nada que confirmar ni
-        //    compensar en NetPay. Se marca PENDIENTE_CONCILIAR (revisión manual)
-        //    y deja de contarse como "en proceso".
+        // 3) EN_PROCESO vencida sin token ni recarga.
+        //    TPV: sin consulta NetPay por folio aún → PENDIENTE_CONCILIAR
+        //    (no CANCELADA automática: el cobro pudo haber quedado en la TPV).
+        //    E-commerce: igual, revisión manual.
         await this.transaccionesrecargaRepository.query(
           `UPDATE ReservasRecarga
               SET Estado = 'PENDIENTE_CONCILIAR'
@@ -1139,10 +2173,51 @@ export class TransaccionesService implements OnModuleInit, OnModuleDestroy {
       }
     }
 
+    // Reservas de pasaje TPV vencidas sin débito registrado.
+    const reservasPasaje: Array<{ clave: string }> =
+      await this.transaccionesdebitoRepository.query(
+        `SELECT ClaveIdempotencia AS clave
+           FROM ReservasDebitoTarjeta
+          WHERE Estado = 'EN_PROCESO'
+            AND FechaCreacion < (NOW() - INTERVAL ? MINUTE)`,
+        [minutos],
+      );
+    for (const r of reservasPasaje) {
+      try {
+        const debitoRows: Array<{ id: number }> =
+          await this.transaccionesdebitoRepository.query(
+            `SELECT Id AS id FROM TransaccionesDebito
+              WHERE ClaveIdempotencia = ? ORDER BY Id ASC LIMIT 1`,
+            [r.clave],
+          );
+        if (debitoRows?.[0]?.id) {
+          await this.transaccionesdebitoRepository.query(
+            `UPDATE ReservasDebitoTarjeta
+                SET Estado = 'COMPLETADA', IdTransaccionDebito = ?
+              WHERE ClaveIdempotencia = ? AND Estado = 'EN_PROCESO'`,
+            [Number(debitoRows[0].id), r.clave],
+          );
+          resueltas++;
+        } else {
+          await this.transaccionesdebitoRepository.query(
+            `UPDATE ReservasDebitoTarjeta
+                SET Estado = 'PENDIENTE_CONCILIAR'
+              WHERE ClaveIdempotencia = ? AND Estado = 'EN_PROCESO'`,
+            [r.clave],
+          );
+        }
+      } catch (error) {
+        this.logger.error(
+          `[CONCILIACION] reserva pasaje ${r.clave}: ${(error as Error)?.message}`,
+        );
+      }
+    }
+
+    const revisadas = reservas.length + reservasPasaje.length;
     this.logger.log(
-      `[CONCILIACION] reservas revisadas=${reservas.length} resueltas=${resueltas}`,
+      `[CONCILIACION] reservas revisadas=${revisadas} resueltas=${resueltas}`,
     );
-    return { revisadas: reservas.length, resueltas };
+    return { revisadas, resueltas };
   }
 
   private async procesarRecarga(
@@ -1177,9 +2252,18 @@ export class TransaccionesService implements OnModuleInit, OnModuleDestroy {
         createTransaccioneRecargaDto.idMetodoPago === EnumMetodoPago.EFECTIVO ||
         createTransaccioneRecargaDto.idMetodoPago ===
           EnumMetodoPago.TRANSFERENCIA;
-      // Regla de negocio: la tarjeta solo la usa el pasajero desde su propia
-      // sesión; caja, administración y operadores recargan en efectivo.
-      if (!esEfectivoOTransferencia && Number(rol) !== 9) {
+      const esTarjetaTerminal =
+        createTransaccioneRecargaDto.idMetodoPago ===
+        EnumMetodoPago.TARJETA_TERMINAL;
+      // Tarjeta e-commerce (3/4): solo pasajero. Efectivo/transferencia y TPV (5):
+      // caja / admin / operador / cajero.
+      if (esTarjetaTerminal) {
+        if (![1, 2, 3, 11].includes(Number(rol))) {
+          throw new ForbiddenException(
+            'Solo caja, administración o validador pueden recargar en terminal.',
+          );
+        }
+      } else if (!esEfectivoOTransferencia && Number(rol) !== 9) {
         throw new ForbiddenException(
           'Las recargas con tarjeta solo las hace el pasajero desde su sesión.',
         );
@@ -1189,11 +2273,8 @@ export class TransaccionesService implements OnModuleInit, OnModuleDestroy {
           'El rol de pasajero no puede recargar en efectivo.',
         );
       }
-      if (
-        esEfectivoOTransferencia &&
-        SecurityFlags.cashRechargeRoles() &&
-        ![1, 2, 3, 11].includes(Number(rol))
-      ) {
+      // N-02 / V3-A-01: restricción de roles incondicional (sin flag).
+      if (esEfectivoOTransferencia && ![1, 2, 3, 11].includes(Number(rol))) {
         throw new ForbiddenException(
           'Solo caja, administración o validador pueden recargar en efectivo.',
         );
@@ -1222,7 +2303,8 @@ export class TransaccionesService implements OnModuleInit, OnModuleDestroy {
         cliente,
       );
 
-      // ✅ Si el método de pago es Tarjeta (3 o 4), primero procesar el pago con Netpay
+      // Tarjeta e-commerce (3/4): el servidor cobra. Tarjeta TPV (5): ya cobró
+      // el Smart SDK; aquí solo se registra evidencia y se abona.
       let pagoNetpayResponse: any = null;
       if (
         createTransaccioneRecargaDto.idMetodoPago ===
@@ -1373,6 +2455,7 @@ export class TransaccionesService implements OnModuleInit, OnModuleDestroy {
           if (!incrementado) {
             throw new NotFoundException('El monedero no fue encontrado.');
           }
+          const pagoTpv = createTransaccioneRecargaDto.pagoTerminal;
           const newTransaccion = manager.create(TransaccionesRecarga, {
             monto: createTransaccioneRecargaDto.monto,
             latitudFinal: createTransaccioneRecargaDto.latitudInicial,
@@ -1407,10 +2490,85 @@ export class TransaccionesService implements OnModuleInit, OnModuleDestroy {
                 EnumMetodoPago.TARJETA_DEBITO
                 ? createTransaccioneRecargaDto.referenceIdNetPay || null
                 : null,
+            orderIdNetPay: esTarjetaTerminal ? pagoTpv?.orderId || null : null,
+            transactionIdNetPay: esTarjetaTerminal
+              ? pagoTpv?.transactionId || null
+              : null,
+            authCodeNetPay: esTarjetaTerminal ? pagoTpv?.authCode || null : null,
+            rrnNetPay: esTarjetaTerminal ? pagoTpv?.rrn || null : null,
+            naturalezaTarjeta: esTarjetaTerminal
+              ? pagoTpv?.naturalezaTarjeta || null
+              : null,
+            bin: esTarjetaTerminal ? pagoTpv?.bin || null : null,
+            ultimos4: esTarjetaTerminal ? pagoTpv?.ultimos4 || null : null,
+            folioNetPay: esTarjetaTerminal ? pagoTpv?.folio || null : null,
+            marcaTarjeta: esTarjetaTerminal ? pagoTpv?.marca || null : null,
+            storeIdNetPay: esTarjetaTerminal ? pagoTpv?.storeId || null : null,
+            afiliacionNetPay: esTarjetaTerminal
+              ? pagoTpv?.afiliacion || null
+              : null,
+            terminalNetPay: esTarjetaTerminal ? pagoTpv?.terminal || null : null,
           });
-          return manager.save(newTransaccion);
+          let saved: TransaccionesRecarga;
+          try {
+            saved = await manager.save(newTransaccion);
+          } catch (error) {
+            if (
+              claveIdempotencia &&
+              (error?.code === 'ER_DUP_ENTRY' || error?.errno === 1062)
+            ) {
+              throw new IdempotenciaDuplicadaError(claveIdempotencia);
+            }
+            throw error;
+          }
+          if (esTarjetaTerminal && reserva?.origen === 'TPV' && pagoTpv) {
+            await this.registrarPagoNetPayConsumido(manager, {
+              origen: 'RECARGA_TPV',
+              orderId: pagoTpv.orderId,
+              transactionId: pagoTpv.transactionId,
+              folio: pagoTpv.folio,
+              idTransaccion: Number(saved.id),
+              clave: reserva.clave,
+              monto: montoFinal,
+              idUser,
+            });
+            const upd: { affectedRows?: number } = await manager.query(
+              `UPDATE ReservasRecarga
+                  SET Estado = 'COMPLETADA', IdTransaccionRecarga = ?
+                WHERE ClaveIdempotencia = ? AND Estado = 'EN_PROCESO'`,
+              [Number(saved.id), reserva.clave],
+            );
+            if (Number(upd?.affectedRows ?? 0) !== 1) {
+              throw new ConflictException(
+                'La reserva cambió de estado y no se puede confirmar.',
+              );
+            }
+          }
+          return saved;
         });
       } catch (commitError) {
+        // T-B1: confirmación concurrente con la misma clave → respuesta
+        // idempotente en lugar de 500 (el rollback ya deshizo el abono).
+        // Solo si NO hubo cargo e-commerce: con cargo se sigue al flujo de
+        // reembolso compensatorio de abajo.
+        if (
+          commitError instanceof IdempotenciaDuplicadaError &&
+          !pagoNetpayResponse?.transactionTokenId
+        ) {
+          const previa = await this.recargaPorClave(
+            commitError.clave,
+            createTransaccioneRecargaDto,
+          );
+          if (previa) return previa;
+          throw new ConflictException(
+            'La claveIdempotencia ya se usó para otra recarga.',
+          );
+        }
+        if (commitError instanceof PagoNetPayYaConsumidoError) {
+          throw new ConflictException(
+            'La evidencia de pago ya fue utilizada en otra operación.',
+          );
+        }
         const tokenId = pagoNetpayResponse?.transactionTokenId;
         if (tokenId) {
           try {
@@ -1452,6 +2610,11 @@ export class TransaccionesService implements OnModuleInit, OnModuleDestroy {
             ]);
           }
         }
+        if (commitError instanceof IdempotenciaDuplicadaError) {
+          throw new ConflictException(
+            'La claveIdempotencia ya se usó para otra recarga.',
+          );
+        }
         throw commitError;
       }
 
@@ -1470,7 +2633,9 @@ export class TransaccionesService implements OnModuleInit, OnModuleDestroy {
         EstatusEnumBitcora.SUCCESS,
       );
 
-      //API response
+      const monederoTras = await this.monederosService.findOneMonederoBySerie(
+        createTransaccioneRecargaDto.numeroSerieMonedero,
+      );
       const result: ApiCrudResponse = {
         status: 'success',
         message: 'Transaccion creado correctamente',
@@ -1479,6 +2644,7 @@ export class TransaccionesService implements OnModuleInit, OnModuleDestroy {
           nombre:
             `${createTransaccioneRecargaDto.numeroSerieMonedero} ${montoFinal} ` ||
             '',
+          saldo: Number(monederoTras.data.saldo),
         },
       };
       return result;
@@ -1553,6 +2719,51 @@ export class TransaccionesService implements OnModuleInit, OnModuleDestroy {
     );
   }
 
+  /** WP-3.15c: valida el token del QR del monedero. */
+  private async verificarQrDebito(
+    qrToken: string | undefined,
+    numeroSerie: string,
+    idMonedero: number,
+  ): Promise<void> {
+    if (!qrToken) {
+      if (SecurityFlags.qrSignatureRequired()) {
+        throw new BadRequestException('QR sin firma: genere un QR nuevo');
+      }
+      this.logger.warn(
+        `[TRANSICION] débito QR sin qrToken (monedero=${numeroSerie}); ` +
+          'active QR_SIGNATURE_REQUIRED=true cuando los validadores lo envíen.',
+      );
+      return;
+    }
+    const r = verificarQr(qrToken, process.env.QR_SIGNING_SECRET ?? '');
+    const mismoMonedero = (p?: { ns: string; im: number }) =>
+      !!p && p.ns === numeroSerie && Number(p.im) === idMonedero;
+    // Un QR vencido durante el trayecto debe poder cerrar (bajada) el viaje
+    // ABIERTA que abrió; si no, el pasajero quedaría cobrado al máximo.
+    if (!r.ok && r.motivo === 'expirado' && mismoMonedero(r.payload)) {
+      const abiertas = await this.transaccionesdebitoRepository.count({
+        where: {
+          numeroSerieMonedero: numeroSerie,
+          controlTransaccion: EnumControlTransacciones.ABIERTA,
+          latitudFinal: IsNull(),
+          longitudFinal: IsNull(),
+        },
+      });
+      if (abiertas > 0) return;
+    }
+    if (!r.ok) {
+      this.logger.warn(`QR rechazado (${r.motivo}) monedero=${numeroSerie}`);
+      throw new BadRequestException(
+        r.motivo === 'expirado'
+          ? 'QR expirado: genere un QR nuevo'
+          : 'QR inválido',
+      );
+    }
+    if (!mismoMonedero(r.payload)) {
+      throw new BadRequestException('QR inválido');
+    }
+  }
+
   private async procesarDebito(
     createTransaccioneDebitoDto: CreateTransaccioneDebitoDto,
     idUser: number,
@@ -1569,13 +2780,13 @@ export class TransaccionesService implements OnModuleInit, OnModuleDestroy {
       // lugar de volver a cobrar. Cubre el reintento del dispositivo (secuencial).
       const claveIdempotencia =
         createTransaccioneDebitoDto.claveIdempotencia?.trim() || null;
-      // H-10/V2-03/V2-16: ventana de transición. Por defecto (flag ausente/no
-      // 'true') se ACEPTA el débito sin claveIdempotencia, pero se deja un
-      // WARNING para alertar. Solo con ENFORCE_IDEMPOTENCY_KEY === 'true' se
-      // rechaza con 400. Cuando la clave SÍ viene, el comportamiento (DUP de
-      // otro monedero → 409, reusar la previa del mismo monedero) queda intacto.
+      // H-10/V2-03/V2-16/V3-B-01: la clave es obligatoria salvo que
+      // ENFORCE_IDEMPOTENCY_KEY=false explícito (ventana de transición, deja
+      // WARNING). Se lee con SecurityFlags, igual que la recarga. Cuando la
+      // clave SÍ viene, el comportamiento (DUP de otro monedero → 409, reusar
+      // la previa del mismo monedero) queda intacto.
       if (!claveIdempotencia) {
-        if (process.env.ENFORCE_IDEMPOTENCY_KEY === 'true') {
+        if (SecurityFlags.idempotencyKey()) {
           throw new BadRequestException(
             'El campo claveIdempotencia es obligatorio',
           );
@@ -1613,6 +2824,16 @@ export class TransaccionesService implements OnModuleInit, OnModuleDestroy {
         throw new BadRequestException('Monedero no encontrado');
       }
       await this.assertMonederoEnTenant(Number(monedero.idCliente), cliente);
+      // WP-3.15c: QR firmado. Si llega qrToken se verifica siempre (firma,
+      // vigencia y que sea del mismo monedero); sin token solo se acepta en
+      // la ventana de transición (QR_SIGNATURE_REQUIRED=false).
+      if (createTransaccioneDebitoDto.esQR === true) {
+        await this.verificarQrDebito(
+          createTransaccioneDebitoDto.qrToken,
+          monedero.numeroSerie,
+          Number(monedero.id),
+        );
+      }
       // Pasajero desactivado: no se cobra (el monedero sigue en Estatus 1
       // porque ahí 0 significa "sin asignar").
       if (monedero.idPasajero) {
@@ -3257,6 +4478,39 @@ export class TransaccionesService implements OnModuleInit, OnModuleDestroy {
       // se cobra dos veces.
       try {
         await this.dataSource.transaction(async (manager) => {
+          // V3-B-02: bloquear monedero y la fila ABIERTA (mismo orden que el
+          // resto de flujos: monedero primero) y confirmar que los datos con
+          // los que se calculó el monto no cambiaron desde la lectura.
+          await this.monederosService.bloquearMonederoParaActualizar(
+            monedero.numeroSerie,
+            manager,
+          );
+          const bloqueada: Array<{
+            ControlTransaccion?: number | string;
+            Monto?: number | string | null;
+            CobroMaximo?: number | string | null;
+            LatitudInicial?: number | string | null;
+            LongitudInicial?: number | string | null;
+          }> = await manager.query(
+            `SELECT ControlTransaccion, Monto, CobroMaximo, LatitudInicial, LongitudInicial
+               FROM TransaccionesDebito WHERE Id = ? FOR UPDATE`,
+            [transaccionAbiertaFisica.id],
+          );
+          const fila = bloqueada?.[0];
+          const igual = (a: unknown, b: unknown) =>
+            (a == null && b == null) || Number(a) === Number(b);
+          if (
+            !fila ||
+            Number(fila.ControlTransaccion) !==
+              Number(EnumControlTransacciones.ABIERTA) ||
+            !igual(fila.Monto, transaccionAbiertaFisica.monto) ||
+            !igual(fila.CobroMaximo, transaccionAbiertaFisica.cobroMaximo) ||
+            !igual(fila.LatitudInicial, transaccionAbiertaFisica.latitudInicial) ||
+            !igual(fila.LongitudInicial, transaccionAbiertaFisica.longitudInicial)
+          ) {
+            throw new Error('ABIERTA_YA_CERRADA');
+          }
+
           const descontado = await this.monederosService.descontarSaldoAtomico(
             monedero.numeroSerie,
             montoConDescuento,
@@ -5717,9 +6971,11 @@ ${fechaCondition};
           }
           break;
 
-        case 3:
-        default:
-          // Cualquier otro rol (admin, etc.): filtrar por idCliente + hijos
+        case 2:
+        case 11:
+          // Administradores del tenant: filtrar por idCliente + hijos.
+          // (Antes `case 3: default:` dejaba inalcanzable la rama de cajero
+          // y cualquier rol no previsto veía todo el tenant.)
           const { ids, placeholders } = await this.clienteHijos(cliente);
 
           if (usarTablaActual && usarTablaHistorico) {
@@ -6228,6 +7484,12 @@ ${fechaConditionHistorico};
               paramsWhere,
             );
           break;
+
+        default:
+          // Rol no previsto: fail-closed.
+          throw new ForbiddenException(
+            'No tiene permisos para consultar recargas.',
+          );
       }
 
       const total = Number(totalResult[0]?.total || 0);

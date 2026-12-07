@@ -16,8 +16,11 @@ import { v4 as uuid } from 'uuid';
 import { BitacoraLoggerService } from 'src/bitacora/bitacora.service';
 import { EstatusEnumBitcora } from 'src/common/ApiResponse';
 import {
+  contentTypeForUploadKind,
   detectAllowedUploadKind,
   extensionForUploadKind,
+  mimeCoincideConTipo,
+  validarContenidoUpload,
 } from 'src/common/magic-bytes';
 import { buildS3ObjectKey, S3FolderNotAllowedError } from './s3-key';
 
@@ -63,6 +66,17 @@ export class S3Service {
       if (!kind) {
         throw new BadRequestException('Solo se permiten PNG, JPG, JPEG o PDF');
       }
+      // V3-C-05: el MIME declarado debe coincidir con el tipo real.
+      if (!mimeCoincideConTipo(file.mimetype, kind)) {
+        throw new BadRequestException(
+          'El tipo declarado no coincide con el contenido del archivo',
+        );
+      }
+      // V3-C-06: estructura completa (sin polyglots ni PDF con contenido activo).
+      const rechazo = validarContenidoUpload(file.buffer, kind);
+      if (rechazo) {
+        throw new BadRequestException(`Archivo no permitido: ${rechazo}`);
+      }
 
       if (file.size >= Number(process.env.UPLOAD_MAX_SIZE)) {
         throw new BadRequestException('Archivo demasiado grande');
@@ -85,7 +99,8 @@ export class S3Service {
           Bucket: this.bucket,
           Key: key,
           Body: file.buffer,
-          ContentType: file.mimetype,
+          // V3-C-05: ContentType del tipo detectado, nunca el del cliente.
+          ContentType: contentTypeForUploadKind(kind),
           ACL: 'private', // sigue siendo privado
         }),
       );

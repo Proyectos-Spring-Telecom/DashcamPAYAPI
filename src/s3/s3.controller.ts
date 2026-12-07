@@ -20,6 +20,7 @@ import { Roles } from 'src/guard/roles.decorator';
 import { UploadDto } from './dto/update-s3.dto';
 import { PresignUrlDto } from './dto/presign-url.dto';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+import { MULTER_LIMITES } from 'src/common/upload-limits';
 
 @ApiTags('S3 - archivos')
 @ApiBearerAuth('bearer-token')
@@ -36,9 +37,15 @@ export class S3Controller {
   @UseInterceptors(
     FileInterceptor('file', {
       storage: multer.memoryStorage(),
-      limits: { fileSize: 10 * 1024 * 1024 }, // máximo 10 MB
+      limits: MULTER_LIMITES,
       fileFilter: (req, file, cb) => {
-        const allowedTypes = ['image/png', 'image/jpeg', 'application/pdf'];
+        // Misma lista que S3Service (image/jpg es alias frecuente de JPEG).
+        const allowedTypes = [
+          'image/png',
+          'image/jpeg',
+          'image/jpg',
+          'application/pdf',
+        ];
         if (!allowedTypes.includes(file.mimetype)) {
           return cb(new Error('Solo se permiten PNG, JPG, JPEG o PDF'), false);
         }

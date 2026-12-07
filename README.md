@@ -59,16 +59,31 @@ $ npm run test:cov
 
 ## Deployment
 
-When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
+Runbook de despliegue (remediación V3, WP-4.4 / WP-4.6):
 
-If you are looking for a cloud-based platform to deploy your NestJS application, check out [Mau](https://mau.nestjs.com), our official platform for deploying NestJS applications on AWS. Mau makes deployment straightforward and fast, requiring just a few simple steps:
+1. **Respaldo** de la base de datos antes de cada versión.
+2. **Pre-chequeos** de las migraciones nuevas: ejecutar las consultas de
+   `scripts/sql/prechecks/` correspondientes; deben devolver 0 filas (las de
+   unicidad detienen la migración si hay duplicados).
+3. **Migraciones** antes de arrancar la versión nueva:
+   `npm run migration:run` (`npm run migration:show` para revisar). La app
+   tiene `migrationsRun: false`: no migra sola.
+4. **Arranque** y verificación de `GET /health/ready`: responde 503
+   `migraciones_pendientes` si la BD no tiene aplicadas todas las migraciones
+   compiladas.
+5. **Variables obligatorias** (Joi falla el arranque si faltan): ver
+   `.env.example`. En producción además `FRONTEND_BASE_URL` (https),
+   `DB_SSL=true` (por defecto) y `JWT_PURPOSE_SECRET` distinto de `JWT_SECRET`.
+   Flags de transición: `ENFORCE_IDEMPOTENCY_KEY` (default `true`),
+   `TPV_CARD_ENABLED` (default `false`), `QR_SIGNATURE_REQUIRED` (default
+   `false`; requiere `QR_SIGNING_SECRET` de 32+ caracteres).
+6. **Paquete de entrega** para auditoría o terceros: `scripts/package-delivery.sh [ref]`
+   (usa `git archive`; solo archivos versionados, con SHA-256 y manifiesto).
 
-```bash
-$ npm install -g @nestjs/mau
-$ mau deploy
-```
-
-With Mau, you can deploy your application in just a few clicks, allowing you to focus on building features rather than managing infrastructure.
+La rama de producción es `Prod`; el trabajo se integra en `Dev`. CI
+(`.github/workflows/ci.yml`) corre build, linters de seguridad
+(`lint:sql`, `lint:roles`, `lint:tenant`, `lint:flags`), pruebas, `npm audit`
+y gitleaks.
 
 ## Resources
 

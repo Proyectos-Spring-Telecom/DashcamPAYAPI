@@ -161,9 +161,24 @@ export class ConteopasajerosService {
       const newConteoPasajero =
         this.conteopasajeroRepository.create(dataToCreate);
 
-      // Guardar el registro
-      const saveResult =
-        await this.conteopasajeroRepository.save(newConteoPasajero);
+      // Guardar el registro. D3-06: un reintento del contador en el mismo
+      // segundo choca con el UNIQUE (serie, FechaHora): se devuelve el conteo
+      // ya registrado en lugar de duplicarlo.
+      let saveResult: any;
+      try {
+        saveResult =
+          await this.conteopasajeroRepository.save(newConteoPasajero);
+      } catch (error) {
+        if (error?.code !== 'ER_DUP_ENTRY' && error?.errno !== 1062) {
+          throw error;
+        }
+        saveResult = await this.conteopasajeroRepository.findOne({
+          where: {
+            numeroSerieContador: createConteopasajeroDto.numeroSerieContador,
+            fechaHora: fechaHora,
+          },
+        });
+      }
       const conteoPasajeroSave = Array.isArray(saveResult)
         ? saveResult[0]
         : saveResult;

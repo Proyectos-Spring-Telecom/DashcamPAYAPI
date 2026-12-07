@@ -37,7 +37,7 @@ export class CatReferenciaServicioController {
     private readonly catReferenciaServicioService: CatReferenciaServicioService,
   ) {}
 
-  @Roles(1, 2)
+  @Roles(1) // N-05: catálogo global, solo superadministrador
   @Post()
   @ApiOperation({
     summary: 'Crear una nueva referencia de servicio',
@@ -150,7 +150,7 @@ export class CatReferenciaServicioController {
     return this.catReferenciaServicioService.findOne(id);
   }
 
-  @Roles(1, 2)
+  @Roles(1) // N-05: catálogo global, solo superadministrador
   @Patch(':id')
   @ApiOperation({
     summary: 'Actualizar una referencia de servicio',
@@ -195,7 +195,7 @@ export class CatReferenciaServicioController {
     );
   }
 
-  @Roles(1, 2)
+  @Roles(1) // N-05: catálogo global, solo superadministrador
   @Delete(':id')
   @ApiOperation({
     summary: 'Eliminar una referencia de servicio',

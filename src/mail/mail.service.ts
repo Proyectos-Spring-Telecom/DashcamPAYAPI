@@ -1,17 +1,117 @@
 // src/email/email.service.ts
 
-import { Injectable } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  OnModuleDestroy,
+  OnModuleInit,
+} from '@nestjs/common';
 import * as nodemailer from 'nodemailer';
 import { escapeHtml } from 'src/common/html-escape';
+import { esRechazoPermanente, MailCola } from './mail-cola';
 
 @Injectable()
-export class MailService {
+export class MailService implements OnModuleInit, OnModuleDestroy {
   private transporter: nodemailer.Transporter;
 
+  private readonly logger = new Logger(MailService.name);
+  private fallosDefinitivos = 0;
+  private cola: MailCola | null = null;
+
+  /**
+   * H-55 (remediación V3): con REDIS_URL el correo va a una cola persistente
+   * BullMQ (ver mail-cola.ts). Sin Redis, o si encolar falla, se envía en el
+   * proceso con 3 intentos. En ambos casos un fallo definitivo deja
+   * MAIL_PERDIDO en el log (sin el destinatario) e incrementa un contador.
+   */
+  onModuleInit(): void {
+    const url = process.env.REDIS_URL;
+    if (!url || process.env.MAIL_QUEUE_ENABLED === 'false') return;
+    this.cola = new MailCola(
+      url,
+      (c) => this.transporter.sendMail(c),
+      (c, motivo) => this.registrarPerdido(c.subject, motivo),
+    );
+    this.logger.log('Correo vía cola BullMQ (REDIS_URL).');
+  }
+
+  async onModuleDestroy(): Promise<void> {
+    await this.cola?.cerrar();
+  }
+
+  private registrarPerdido(asunto: unknown, motivo: string): void {
+    this.fallosDefinitivos++;
+    this.logger.error(
+      `MAIL_PERDIDO asunto="${String(asunto ?? '')}" motivo="${motivo}" fallos=${this.fallosDefinitivos}`,
+    );
+  }
+
+  private async enviarConReintentos(
+    opts: nodemailer.SendMailOptions,
+  ): Promise<unknown> {
+    if (this.cola) {
+      try {
+        await this.cola.encolar({
+          from: typeof opts.from === 'string' ? opts.from : undefined,
+          to: String(opts.to),
+          subject: String(opts.subject ?? ''),
+          html: String(opts.html ?? ''),
+        });
+        return;
+      } catch (e) {
+        this.logger.warn(
+          `No se pudo encolar el correo; se envía directo: ${(e as Error).message}`,
+        );
+      }
+    }
+    return this.enviarDirecto(opts);
+  }
+
+  private async enviarDirecto(
+    opts: nodemailer.SendMailOptions,
+  ): Promise<unknown> {
+    const esperas = [0, 2000, 10000];
+    let ultimo: unknown;
+    for (const ms of esperas) {
+      if (ms) await new Promise((r) => setTimeout(r, ms));
+      try {
+        return await this.transporter.sendMail(opts);
+      } catch (e) {
+        ultimo = e;
+        // 5xx permanente (buzón inexistente, rechazo): no reintentar.
+        if (esRechazoPermanente(e)) break;
+      }
+    }
+    this.registrarPerdido(
+      opts.subject,
+      (ultimo as Error)?.message ?? 'desconocido',
+    );
+    throw ultimo;
+  }
+
+  getFallosDefinitivos(): number {
+    return this.fallosDefinitivos;
+  }
+  private avisoFrontend = false;
+
+  /**
+   * WP-3.15d: en producción FRONTEND_BASE_URL es obligatorio (Joi lo exige y
+   * aquí se falla en vez de mandar enlaces al entorno /dev). Fuera de
+   * producción se conserva el valor anterior con un aviso.
+   */
   private frontendBaseUrl(): string {
-    return (
-      process.env.FRONTEND_BASE_URL || 'https://dashcampay.com/dev'
-    ).replace(/\/$/, '');
+    const v = process.env.FRONTEND_BASE_URL;
+    if (v) return v.replace(/\/$/, '');
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('FRONTEND_BASE_URL no configurado');
+    }
+    if (!this.avisoFrontend) {
+      this.avisoFrontend = true;
+      this.logger.warn(
+        'FRONTEND_BASE_URL no configurado; se usa https://dashcampay.com/dev',
+      );
+    }
+    return 'https://dashcampay.com/dev';
   }
 
   constructor() {
@@ -45,8 +145,10 @@ export class MailService {
   ) {
     const safeName = escapeHtml(name);
     const safeCodigo = escapeHtml(codigo);
-    const _url = `${this.frontendBaseUrl()}/login/verify?token=${encodeURIComponent(token)}`;
-    await this.transporter.sendMail({
+    // WP-3.15d: el token va en el fragmento (#), que el navegador no envía al
+    // servidor ni a terceros (Referer, logs de proxy/CDN).
+    const _url = `${this.frontendBaseUrl()}/login/verify#token=${encodeURIComponent(token)}`;
+    await this.enviarConReintentos({
       from: `<${process.env.E_MAIL}>`,
       to,
       subject: '¡Bienvenido!',
@@ -149,9 +251,10 @@ export class MailService {
   }
 
   async sendResetPasswordEmail(to: string, name: string, token: string) {
-    const url = `${this.frontendBaseUrl()}/signup?token=${encodeURIComponent(token)}`;
+    // WP-3.15d: token en el fragmento; la WebApp debe leerlo de location.hash.
+    const url = `${this.frontendBaseUrl()}/signup#token=${encodeURIComponent(token)}`;
 
-    await this.transporter.sendMail({
+    await this.enviarConReintentos({
       from: ` <${process.env.E_MAIL}>`,
       to,
       subject: 'Restablecer Contraseña',
@@ -217,6 +320,33 @@ export class MailService {
             </td>
         </tr>
     </table>
+</body>
+</html>
+    `,
+    });
+  }
+  /**
+   * H-39 (remediación V3): aviso al titular cuando alguien intenta registrar
+   * una cuenta con su correo. El registro responde igual que uno nuevo.
+   */
+  async sendRegistroExistenteEmail(to: string, name: string) {
+    const safeName = escapeHtml(name);
+    const url = `${this.frontendBaseUrl()}/login`;
+    await this.enviarConReintentos({
+      from: `<${process.env.E_MAIL}>`,
+      to,
+      subject: 'Intento de registro con tu correo',
+      html: `
+<!DOCTYPE html>
+<html lang="es">
+<head><meta charset="UTF-8"><title>Intento de registro</title></head>
+<body style="font-family: 'Open Sans', sans-serif;">
+  <p>Hola ${safeName},</p>
+  <p>Recibimos una solicitud para crear una cuenta de DashCamPay con este
+  correo, pero ya tienes una cuenta registrada.</p>
+  <p>Si fuiste tú, inicia sesión en <a href="${url}">${escapeHtml(url)}</a>
+  o usa la opción "Olvidé mi contraseña". Si no fuiste tú, puedes ignorar
+  este mensaje: no se hizo ningún cambio en tu cuenta.</p>
 </body>
 </html>
     `,

@@ -6,7 +6,13 @@ export function corsOrigins(): string[] {
     .filter((o) => o.length > 0);
 }
 
-/** Sin Origin (apps nativas, curl) se permite; el navegador siempre lo manda. */
+/**
+ * V3-C-03: solo un Origin de la allowlist recibe cabeceras CORS (con
+ * credentials). Sin Origin (apps nativas, curl, healthchecks) no se emiten
+ * cabeceras CORS: esos clientes no las necesitan y la petición se procesa
+ * igual; así nunca se responde `Access-Control-Allow-Credentials` a un
+ * origen no verificado.
+ */
 export function isOriginAllowed(origin: string | undefined): boolean {
-  return !origin || corsOrigins().includes(origin);
+  return !!origin && corsOrigins().includes(origin);
 }

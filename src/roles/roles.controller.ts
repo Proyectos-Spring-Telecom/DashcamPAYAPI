@@ -31,7 +31,7 @@ import { TenantExempt } from 'src/common/tenant/tenant-resource.decorator';
 export class RolesController {
   constructor(private readonly rolesService: RolesService) {}
 
-  @Roles(1, 2)
+  @Roles(1) // N-05: catálogo global, solo superadministrador
   @Post()
   create(@Body() createRoleDto: CreateRolDto, @Request() req) {
     const idUser = req.user.userId;
@@ -65,7 +65,7 @@ export class RolesController {
     return this.rolesService.findOne(id);
   }
 
-  @Roles(1, 2)
+  @Roles(1) // N-05: catálogo global, solo superadministrador
   @Put(':id')
   update(
     @Param('id', ParseIntPipe) id: number,
@@ -76,7 +76,7 @@ export class RolesController {
     return this.rolesService.update(id, idUser, updateRoleDto);
   }
 
-  @Roles(1, 2)
+  @Roles(1) // N-05: catálogo global, solo superadministrador
   @Patch('estatus/:id')
   async updateEstatus(
     @Param('id', ParseIntPipe) id: number,
@@ -91,7 +91,7 @@ export class RolesController {
     );
   }
 
-  @Roles(1, 2)
+  @Roles(1) // N-05: catálogo global, solo superadministrador
   @Delete(':id')
   remove(@Param('id') id: string, @Request() req) {
     const idUser = req.user.userId;

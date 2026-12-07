@@ -86,7 +86,7 @@ export class VariantesService {
 
       // Aplicamos interpolación
       const { recorridoDetallado, distanciaKm: _distanciaKm } =
-        await generarRecorridoDetallado(puntos as any);
+        await generarRecorridoDetallado(puntos);
 
       newVariante.recorridoInterpolar = recorridoDetallado;
 
@@ -117,7 +117,7 @@ export class VariantesService {
         const {
           recorridoDetallado: recorridoInterpolarRegreso,
           distanciaKm: distanciaKmRegreso,
-        } = await generarRecorridoDetallado(recorridoDetalladoRegreso as any);
+        } = await generarRecorridoDetallado(recorridoDetalladoRegreso);
 
         newVarianteRegreso.recorridoInterpolar = recorridoInterpolarRegreso;
         if (distanciaKmRegreso) {
@@ -1034,7 +1034,7 @@ LIMIT 1
         const {
           recorridoDetallado: nuevoRecorrido,
           distanciaKm: _distanciaKm,
-        } = await generarRecorridoDetallado(puntos as any);
+        } = await generarRecorridoDetallado(puntos);
 
         newVariante.recorridoInterpolar = nuevoRecorrido;
       }
