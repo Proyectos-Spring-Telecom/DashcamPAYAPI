@@ -1140,6 +1140,22 @@ ORDER BY m.Id DESC;
           throw new NotFoundException('El monedero no fue encontrado.');
         }
       }
+      // Mismo criterio que obtenerMainPasajero: saldo = SUM de monederos activos del pasajero.
+      let saldo = Number(monedero.saldo);
+      if (monedero.idPasajero != null) {
+        const row = await this.monederoRepository
+          .createQueryBuilder('m')
+          .select('COALESCE(SUM(m.Saldo), 0)', 'saldoTotal')
+          .where('m.IdPasajero = :idPasajero', {
+            idPasajero: monedero.idPasajero,
+          })
+          .andWhere('m.Estatus = :estatus', {
+            estatus: EnumEstatusMonederos.ACTIVO,
+          })
+          .getRawOne<{ saldoTotal: string | number }>();
+        saldo = Number(row?.saldoTotal ?? 0);
+      }
+
       const rolNum = Number(rol);
       const esCaja = rolNum === 1 || rolNum === 2 || rolNum === 11;
       const esDueno =
@@ -1151,7 +1167,7 @@ ORDER BY m.Id DESC;
       const monederoResult = {
         ...resto,
         id: Number(monedero.id),
-        saldo: Number(monedero.saldo),
+        saldo,
         idPasajero: Number(monedero.idPasajero),
         idCliente: Number(monedero.idCliente),
         tipoMonedero: monedero.esVirtual === 1 ? 'virtual' : 'fisico',
