@@ -1,4 +1,8 @@
 import {
+  emitirDeviceToken,
+  revocarDeviceToken,
+} from 'src/posiciones/device-token.provisioning';
+import {
   clienteHijosDesdeSp,
   clientesPermitidos,
   tieneIdsTenant,
@@ -868,5 +872,60 @@ ORDER BY d.Id DESC;
         message: 'Ocurrió un error al intentar eliminar el Validador.',
       });
     }
+  }
+
+  /** D3-02: emite (o rota) la credencial x-device-token del validador. */
+  async emitirTokenDispositivo(
+    id: number,
+    idUser: number,
+    cliente = 0,
+    rol = 1,
+  ): Promise<{ status: string; message: string; data: { token: string } }> {
+    const validador = await this.validadoresRepository.findOne({ where: { id } });
+    if (!validador) {
+      throw new NotFoundException('Validador no encontrado.');
+    }
+    await this.assertValidadorTenant(validador, id, cliente, rol);
+    const token = await emitirDeviceToken(this.validadoresRepository, id);
+    await this.bitacoraLogger.logToBitacora(
+      'Validadores',
+      `Se emitió credencial de dispositivo para el validador ID ${id}.`,
+      'UPDATE',
+      { id },
+      idUser,
+      11,
+      EstatusEnumBitcora.SUCCESS,
+    );
+    return {
+      status: 'success',
+      message:
+        'Credencial emitida. Guárdela en el dispositivo: no se volverá a mostrar.',
+      data: { token },
+    };
+  }
+
+  /** D3-02: revoca la credencial x-device-token del validador. */
+  async revocarTokenDispositivo(
+    id: number,
+    idUser: number,
+    cliente = 0,
+    rol = 1,
+  ): Promise<{ status: string; message: string }> {
+    const validador = await this.validadoresRepository.findOne({ where: { id } });
+    if (!validador) {
+      throw new NotFoundException('Validador no encontrado.');
+    }
+    await this.assertValidadorTenant(validador, id, cliente, rol);
+    await revocarDeviceToken(this.validadoresRepository, id);
+    await this.bitacoraLogger.logToBitacora(
+      'Validadores',
+      `Se revocó la credencial de dispositivo del validador ID ${id}.`,
+      'UPDATE',
+      { id },
+      idUser,
+      11,
+      EstatusEnumBitcora.SUCCESS,
+    );
+    return { status: 'success', message: 'Credencial revocada.' };
   }
 }

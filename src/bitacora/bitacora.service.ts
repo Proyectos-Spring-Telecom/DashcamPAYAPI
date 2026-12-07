@@ -63,14 +63,50 @@ export class BitacoraLoggerService implements OnModuleDestroy {
     this.encolar(args);
   }
 
+  /** V3-C-01: escrituras de bitácora perdidas desde el arranque. */
+  private fallosEscritura = 0;
+
+  /** Para health/monitoreo: cuántos eventos no se pudieron registrar. */
+  getFallosEscritura(): number {
+    return this.fallosEscritura;
+  }
+
   private encolar(args: BitacoraArgs): void {
     this.cola = this.cola
-      .then(() => this.logToBitacora(...args))
-      .catch((error) =>
+      .then(() => this.escribirConReintentos(args))
+      .catch((error) => {
+        // V3-C-01: fail-open (no revierte el cobro) pero visible: contador,
+        // log de nivel error con los datos mínimos para reconstruir el evento.
+        this.fallosEscritura++;
+        const [modulo, descripcion, accion, , idUsuario, idModulo, estatus] =
+          args;
         this.logger.error(
-          `No se pudo registrar la bitácora: ${(error as Error)?.message}`,
-        ),
-      );
+          `BITACORA_PERDIDA total=${this.fallosEscritura} modulo=${String(
+            modulo,
+          )} accion=${String(accion)} idUsuario=${String(
+            idUsuario,
+          )} idModulo=${String(idModulo)} estatus=${String(
+            estatus,
+          )} descripcion=${JSON.stringify(String(descripcion ?? '').slice(0, 200))}: ${
+            (error as Error)?.message
+          }`,
+        );
+      });
+  }
+
+  private async escribirConReintentos(args: BitacoraArgs): Promise<void> {
+    const esperas = [0, 200, 1000];
+    let ultimo: unknown;
+    for (const ms of esperas) {
+      if (ms) await new Promise((r) => setTimeout(r, ms));
+      try {
+        await this.logToBitacora(...args);
+        return;
+      } catch (error) {
+        ultimo = error;
+      }
+    }
+    throw ultimo;
   }
 
   private subscriberTransacciones(): EntitySubscriberInterface {
@@ -542,13 +578,14 @@ ORDER BY b.FechaCreacion DESC;
   }
 
   private isAllowedQueryKey(key: string): boolean {
+    // V3-C-04: sin comodín /^clave/ (dejaba pasar claveAcceso, claveRastreo,
+    // claveInterbancaria). claveIdempotencia está en la lista explícita.
     return /^(id|ids|estatus|monto|accion|rol|cantidad|cantidadPasajes|claveIdempotencia)$/i.test(
       key,
     )
       || /^id[A-Z]/.test(key)
       || /Id$/.test(key)
-      || /^numeroSerie/i.test(key)
-      || /^clave/i.test(key);
+      || /^numeroSerie/i.test(key);
   }
 
   private pickQueryIds(value: unknown, depth = 0): Record<string, unknown> {
@@ -587,11 +624,8 @@ ORDER BY b.FechaCreacion DESC;
     return this.pickQueryIds(query);
   }
 
-  async verifyIntegrity(id: number): Promise<{ id: number; valido: boolean }> {
-    const r = await this.bitacoraRepository.findOne({ where: { id } });
-    if (!r) {
-      throw new NotFoundException(`Bitácora con ID ${id} no encontrada.`);
-    }
+  /** HMAC de una fila (formato encadenado o legacy, con tolerancia M-013). */
+  private hmacFilaValido(r: Bitacora): boolean {
     const campos = {
       modulo: r.modulo,
       descripcion: r.descripcion,
@@ -611,15 +645,24 @@ ORDER BY b.FechaCreacion DESC;
       ) ||
       (!r.hashAnterior &&
         hashesIguales(r.hash, hmacBitacora(bitacoraCanonical(c), secret)));
-    let valido = coincide(campos);
-    if (!valido && r.fechaCreacion) {
+    if (coincide(campos)) return true;
+    if (r.fechaCreacion) {
       // Registros previos al truncado (M-013): MySQL redondeó hacia arriba los
       // milisegundos que el hash había truncado; se compara con 1 s menos.
-      valido = coincide({
+      return coincide({
         ...campos,
         fechaCreacion: new Date(new Date(r.fechaCreacion).getTime() - 1000),
       });
     }
+    return false;
+  }
+
+  async verifyIntegrity(id: number): Promise<{ id: number; valido: boolean }> {
+    const r = await this.bitacoraRepository.findOne({ where: { id } });
+    if (!r) {
+      throw new NotFoundException(`Bitácora con ID ${id} no encontrada.`);
+    }
+    let valido = this.hmacFilaValido(r);
     if (valido && r.hashAnterior) {
       const previa: Array<{ Hash?: string | null }> =
         await this.bitacoraRepository.query(
@@ -627,7 +670,104 @@ ORDER BY b.FechaCreacion DESC;
           [r.id],
         );
       valido = hashesIguales(previa[0]?.Hash ?? null, r.hashAnterior);
+    } else if (valido && !r.hashAnterior) {
+      // N-09: una fila sin encadenar solo es legítima si es anterior al inicio
+      // de la cadena. Después de la primera fila encadenada, una fila "legacy"
+      // es una inserción o reescritura fuera del flujo normal.
+      const encadenadaPrevia: Array<{ Id?: number }> =
+        await this.bitacoraRepository.query(
+          'SELECT Id FROM Bitacora WHERE Id < ? AND HashAnterior IS NOT NULL LIMIT 1',
+          [r.id],
+        );
+      if (encadenadaPrevia.length > 0) valido = false;
     }
     return { id, valido };
+  }
+
+  /**
+   * N-09 / V3-C-01: verificación de la cadena completa en un rango. Detecta
+   * filas alteradas (HMAC), filas borradas o reordenadas en medio (enlace
+   * HashAnterior) y filas legacy insertadas después del inicio de la cadena.
+   * Con `hasta` omitido verifica hasta la última fila y devuelve su hash como
+   * ancla para comparar contra una copia externa (detección de truncado de cola).
+   */
+  async verifyChain(
+    desde: number,
+    hasta?: number,
+  ): Promise<{
+    desde: number;
+    hasta: number | null;
+    revisadas: number;
+    valido: boolean;
+    primeraInvalida: number | null;
+    motivo: string | null;
+    ultimoId: number | null;
+    ultimoHash: string | null;
+  }> {
+    const LIMITE = 5000;
+    const inicio = Math.max(1, Math.floor(desde));
+    const fin =
+      hasta != null && Number.isFinite(hasta) ? Math.floor(hasta) : null;
+    const filas = await this.bitacoraRepository
+      .createQueryBuilder('b')
+      .where('b.id >= :inicio', { inicio })
+      .andWhere(fin != null ? 'b.id <= :fin' : '1=1', { fin })
+      .orderBy('b.id', 'ASC')
+      .limit(LIMITE)
+      .getMany();
+
+    const previa: Array<{ Hash?: string | null; HashAnterior?: string | null }> =
+      await this.bitacoraRepository.query(
+        'SELECT Hash, HashAnterior FROM Bitacora WHERE Id < ? ORDER BY Id DESC LIMIT 1',
+        [inicio],
+      );
+    let hashPrevio: string | null = previa[0]?.Hash ?? null;
+    let cadenaIniciada = !!previa[0]?.HashAnterior;
+    if (!cadenaIniciada && inicio > 1) {
+      const enc: Array<{ Id?: number }> = await this.bitacoraRepository.query(
+        'SELECT Id FROM Bitacora WHERE Id < ? AND HashAnterior IS NOT NULL LIMIT 1',
+        [inicio],
+      );
+      cadenaIniciada = enc.length > 0;
+    }
+
+    const resultado = (
+      valido: boolean,
+      primeraInvalida: number | null,
+      motivo: string | null,
+    ) => ({
+      desde: inicio,
+      hasta: fin,
+      revisadas: filas.length,
+      valido,
+      primeraInvalida,
+      motivo,
+      ultimoId: filas.length ? Number(filas[filas.length - 1].id) : null,
+      ultimoHash: filas.length ? filas[filas.length - 1].hash : null,
+    });
+
+    for (const r of filas) {
+      if (!this.hmacFilaValido(r)) {
+        return resultado(false, Number(r.id), 'HMAC no coincide');
+      }
+      if (r.hashAnterior) {
+        if (!hashesIguales(hashPrevio, r.hashAnterior)) {
+          return resultado(
+            false,
+            Number(r.id),
+            'Enlace roto: falta, sobra o se alteró la fila anterior',
+          );
+        }
+        cadenaIniciada = true;
+      } else if (cadenaIniciada) {
+        return resultado(
+          false,
+          Number(r.id),
+          'Fila sin encadenar después del inicio de la cadena',
+        );
+      }
+      hashPrevio = r.hash;
+    }
+    return resultado(true, null, null);
   }
 }

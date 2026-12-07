@@ -33,6 +33,7 @@ import { TransaccionesRecarga } from 'src/entities/TransaccionesRecarga';
 import { Pasajeros } from 'src/entities/Pasajeros';
 import { QRCodes } from 'src/entities/QRCodes';
 import * as QRCode from 'qrcode';
+import { firmarQr, qrTtlSegundos } from 'src/common/qr-firma';
 import {
   clientesPermitidos,
   clienteHijosDesdeSp,
@@ -1629,10 +1630,26 @@ ORDER BY m.Id DESC;
 
       // Validar que si se intenta asignar un idPasajero, el monedero no esté ya asignado a otro pasajero
       if (updateMonederoDto.idPasajero !== undefined) {
+        // V3 (WP-3.15a): igual que en el alta (H-17), el pasajero debe existir,
+        // estar activo y pertenecer al mismo cliente que el monedero. Antes se
+        // podía vincular un pasajero de otro tenant con solo conocer su Id.
+        if (updateMonederoDto.idPasajero !== null) {
+          const [pas] = await this.dataSource.query(
+            `SELECT p.Id AS id, u.IdCliente AS idCliente
+               FROM Pasajeros p
+               LEFT JOIN Usuarios u ON u.Id = p.IdUsuario
+              WHERE p.Id = ? AND p.Estatus = 1`,
+            [Number(updateMonederoDto.idPasajero)],
+          );
+          if (!pas || Number(pas.idCliente) !== Number(monedero.idCliente)) {
+            throw new NotFoundException('Pasajero no encontrado');
+          }
+        }
+
         // Si el monedero ya tiene un idPasajero y es diferente al que se intenta asignar
         if (
           monedero.idPasajero &&
-          monedero.idPasajero !== updateMonederoDto.idPasajero
+          Number(monedero.idPasajero) !== Number(updateMonederoDto.idPasajero)
         ) {
           const pasajeroAsociado = await this.pasajeroRepository.findOne({
             where: { id: monedero.idPasajero },
@@ -2071,12 +2088,34 @@ ORDER BY m.Id DESC;
 
       // Si no existe o tiene estatus diferente de 1, generar uno nuevo
       // Crear el contenido del QR como JSON para que la app pueda leerlo y usarlo
+      // WP-3.15c: se agrega `token` (HMAC + expiración). Los campos en claro se
+      // conservan para compatibilidad con los validadores actuales; el validador
+      // debe enviar `token` como qrToken. El saldo es solo informativo: el
+      // servidor cobra contra el saldo de la BD. Como cada token es distinto,
+      // la comparación de arriba ya no reutiliza QRs: siempre se emite uno nuevo
+      // y el anterior queda inactivo.
+      const secretQr = process.env.QR_SIGNING_SECRET ?? '';
+      let token: string | undefined;
+      let exp: number | undefined;
+      if (secretQr.length >= 32) {
+        ({ token, exp } = firmarQr(
+          {
+            ns: monedero.numeroSerie,
+            im: Number(monedero.id),
+            ip: Number(pasajero.id),
+            np: numeroPasajes,
+          },
+          secretQr,
+          qrTtlSegundos(),
+        ));
+      }
       const qrData = JSON.stringify({
         saldo: saldo,
         numeroSerie: monedero.numeroSerie,
         idMonedero: monedero.id,
         idPasajero: pasajero.id,
         numeroPasajes: numeroPasajes,
+        ...(token ? { token, exp } : {}),
       });
 
       // Generar el QR en base64
@@ -2106,6 +2145,7 @@ ORDER BY m.Id DESC;
           numeroSerie: monedero.numeroSerie,
           idQR: nuevoQR.id,
           numeroPasajes: numeroPasajes,
+          ...(exp ? { expiraEn: new Date(exp * 1000).toISOString() } : {}),
         },
       };
     } catch (error) {

@@ -31,7 +31,7 @@ import { TenantExempt } from 'src/common/tenant/tenant-resource.decorator';
 export class PermisosController {
   constructor(private readonly permisosService: PermisosService) {}
 
-  @Roles(1, 2)
+  @Roles(1) // N-05: catálogo global, solo superadministrador
   @Post()
   async createPermioso(
     @Body() createPermiso: CreatePermisoDto,
@@ -68,7 +68,7 @@ export class PermisosController {
     return await this.permisosService.findOne(+id);
   }
 
-  @Roles(1, 2)
+  @Roles(1) // N-05: catálogo global, solo superadministrador
   @Put(':id')
   async update(
     @Param('id', ParseIntPipe) id: number,
@@ -79,7 +79,7 @@ export class PermisosController {
     return await this.permisosService.update(id, updatePermisoDto, idUser);
   }
 
-  @Roles(1, 2)
+  @Roles(1) // N-05: catálogo global, solo superadministrador
   @Patch(':id/estatus')
   async updatePermisoEstatus(
     @Param('id') id: string,
@@ -94,7 +94,7 @@ export class PermisosController {
     );
   }
 
-  @Roles(1, 2)
+  @Roles(1) // N-05: catálogo global, solo superadministrador
   @Delete(':id')
   remove(@Param('id') id: string, @Request() req): Promise<ApiCrudResponse> {
     const idUser = req.user.userId;

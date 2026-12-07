@@ -123,6 +123,28 @@ export class DebitoTarjetaTerminal1737900016000 implements MigrationInterface {
   }
 
   public async down(q: QueryRunner): Promise<void> {
+    // T-B8: no revertir si ya hay cobros TPV registrados: el down() borraría
+    // la evidencia y el MODIFY ... NOT NULL fallaría a medias.
+    const tpv: Array<{ cnt: number | string }> = await q.query(`
+      SELECT COUNT(*) AS cnt FROM TransaccionesDebito
+       WHERE NumeroSerieMonedero IS NULL
+    `);
+    if (Number(tpv[0]?.cnt ?? 0) > 0) {
+      throw new Error(
+        'DebitoTarjetaTerminal.down(): existen débitos sin monedero (cobros TPV). ' +
+          'Respáldelos y elimínelos manualmente antes de revertir.',
+      );
+    }
+    const hist: Array<{ cnt: number | string }> = await q.query(`
+      SELECT COUNT(*) AS cnt FROM HistoricoTransaccionesDebito
+       WHERE NumeroSerieMonedero IS NULL
+    `);
+    if (Number(hist[0]?.cnt ?? 0) > 0) {
+      throw new Error(
+        'DebitoTarjetaTerminal.down(): existen históricos de débito sin monedero. ' +
+          'Respáldelos antes de revertir.',
+      );
+    }
     const drop = [
       'CantidadPasajes',
       'TerminalNetPay',
@@ -144,6 +166,10 @@ export class DebitoTarjetaTerminal1737900016000 implements MigrationInterface {
     }
     await q.query(`
       ALTER TABLE TransaccionesDebito
+        MODIFY COLUMN NumeroSerieMonedero VARCHAR(100) NOT NULL
+    `);
+    await q.query(`
+      ALTER TABLE HistoricoTransaccionesDebito
         MODIFY COLUMN NumeroSerieMonedero VARCHAR(100) NOT NULL
     `);
     await q.query(`DROP TABLE IF EXISTS ReservasDebitoTarjeta`);
@@ -175,6 +201,11 @@ export class DebitoTarjetaTerminal1737900016000 implements MigrationInterface {
     table: string,
     column: string,
   ): Promise<void> {
+    // T-I1: identificadores solo desde listas internas; se validan igual
+    // porque el lint permite interpolar `table`/`column` en migraciones.
+    if (!/^[A-Za-z0-9_]+$/.test(table) || !/^[A-Za-z0-9_]+$/.test(column)) {
+      throw new Error(`Identificador SQL inválido: ${table}.${column}`);
+    }
     const rows: Array<{ cnt: number | string }> = await q.query(
       `
       SELECT COUNT(*) AS cnt

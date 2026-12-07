@@ -10,7 +10,6 @@ import { DataSource } from 'typeorm';
 import { Validadores } from 'src/entities/Validadores';
 import { Contadores } from 'src/entities/Contadores';
 import { ROLES_CONOCIDOS, ROLES_KEY } from 'src/guard/roles.decorator';
-import { SecurityFlags } from 'src/common/security-flags';
 import { tokenCoincide } from './device-token.util';
 
 export type DeviceEntidad = 'validador' | 'contador';
@@ -112,8 +111,9 @@ export class DeviceOrJwtGuard extends AuthGuard('jwt') implements CanActivate {
       context.getHandler(),
       context.getClass(),
     ]);
+    // V3-A-01: deny-by-default incondicional (igual que RolesGuard).
     if (!required || required.length === 0) {
-      return !SecurityFlags.rolesDenyDefault();
+      return false;
     }
     return required.includes(rol);
   }

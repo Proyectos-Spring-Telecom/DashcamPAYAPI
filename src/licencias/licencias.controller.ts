@@ -28,6 +28,7 @@ import {
   ApiOperation,
   ApiBody,
 } from '@nestjs/swagger';
+import { MULTER_LIMITES } from 'src/common/upload-limits';
 
 @ApiTags('Licencias')
 @ApiBearerAuth('bearer-token')
@@ -42,7 +43,7 @@ export class LicenciasController {
   @UseInterceptors(
     FileInterceptor('licencia', {
       storage: multer.memoryStorage(),
-      limits: { fileSize: 10 * 1024 * 1024 }, // máximo 10 MB
+      limits: MULTER_LIMITES,
       fileFilter: (req, file, cb) => {
         const allowedTypes = [
           'image/png',

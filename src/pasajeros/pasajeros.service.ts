@@ -125,7 +125,7 @@ export class PasajerosService {
       });
       if (pasajero) {
         throw new BadRequestException(
-          `El pasajero con el correo electrónico ${createPasajeroDto.correo} ya está registrado en el sistema.`,
+          'El pasajero ya está registrado en el sistema.',
         );
       }
       const existUsuario = await this.usuariosRepository.findOne({
@@ -134,7 +134,7 @@ export class PasajerosService {
       });
       if (existUsuario) {
         throw new BadRequestException(
-          `El usuario con el correo electrónico ${createPasajeroDto.correo} ya está registrado en el sistema.`,
+          'El usuario ya está registrado en el sistema.',
         );
       }
 
@@ -473,9 +473,7 @@ export class PasajerosService {
         },
       });
       if (pasajero) {
-        throw new BadRequestException(
-          `El pasajero con el correo electrónico ${createPasajeroAfiliacionDto.correo} ya se encuentra registrado.`,
-        );
+        throw new BadRequestException('No se pudo completar el registro.');
       }
       const newPasajero = await this.pasajeroRepository.create({
         ...createPasajeroAfiliacionDto,

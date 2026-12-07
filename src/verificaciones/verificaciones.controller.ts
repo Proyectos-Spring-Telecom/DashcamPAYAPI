@@ -32,6 +32,7 @@ import { JwtAuthGuard } from 'src/guard/jwt-auth.guard';
 import { Roles } from 'src/guard/roles.decorator';
 import { TenantOwnershipGuard } from 'src/common/tenant/tenant-ownership.guard';
 import { TenantResource } from 'src/common/tenant/tenant-resource.decorator';
+import { MULTER_LIMITES } from 'src/common/upload-limits';
 
 @ApiTags('Verificaciones')
 @ApiBearerAuth('bearer-token')
@@ -46,7 +47,7 @@ export class VerificacionesController {
   @UseInterceptors(
     FileInterceptor('notaVerificacion', {
       storage: multer.memoryStorage(),
-      limits: { fileSize: 10 * 1024 * 1024 }, // máximo 10 MB
+      limits: MULTER_LIMITES,
       fileFilter: (req, file, cb) => {
         const allowedTypes = [
           'image/png',
@@ -201,7 +202,7 @@ export class VerificacionesController {
   @UseInterceptors(
     FileInterceptor('notaVerificacion', {
       storage: multer.memoryStorage(),
-      limits: { fileSize: 10 * 1024 * 1024 }, // máximo 10 MB
+      limits: MULTER_LIMITES,
       fileFilter: (req, file, cb) => {
         const allowedTypes = [
           'image/png',

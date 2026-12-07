@@ -87,11 +87,11 @@ export class AuthService {
   ) {}
 
   private purposeSecret(): string {
-    const secret =
-      process.env.JWT_PURPOSE_SECRET || process.env.JWT_SECRET || '';
-    if (!secret) {
+    // WP-3.15f: sin fallback a JWT_SECRET (Joi exige que sea distinto).
+    const secret = process.env.JWT_PURPOSE_SECRET || '';
+    if (!secret || secret === process.env.JWT_SECRET) {
       throw new InternalServerErrorException(
-        'JWT_PURPOSE_SECRET / JWT_SECRET no configurado',
+        'JWT_PURPOSE_SECRET no configurado',
       );
     }
     return secret;
@@ -574,6 +574,15 @@ LEFT JOIN LicenciasJSON lj ON lj.IdUsuario = du.IdUsuario;
     return numeroSerie;
   }
 
+  /** H-39: respuesta idéntica para alta nueva y correo ya registrado. */
+  private respuestaRegistroGenerica(): ApiCrudResponse {
+    return {
+      status: 'success',
+      message:
+        'Registro recibido. Si el correo es válido recibirás un mensaje para confirmar tu cuenta.',
+    };
+  }
+
   // ========================================
   //Creacion de una afiliacion
   // ========================================
@@ -598,6 +607,41 @@ LEFT JOIN LicenciasJSON lj ON lj.IdUsuario = du.IdUsuario;
           );
         }
       };
+
+      // H-39 (remediación V3): el registro no revela si el correo ya existe.
+      // Se verifica ANTES de crear el monedero automático (no deja monederos
+      // huérfanos), se responde igual que un alta nueva y se avisa por correo
+      // al titular. El hash de bcrypt iguala el tiempo de respuesta.
+      const existente = await this.usuariosRepository.findOne({
+        where: { userName: createAltaPasajaroDto.correo },
+        select: ['id', 'userName', 'nombre', 'apellidoPaterno'],
+      });
+      if (existente) {
+        await bcrypt.hash(createAltaPasajaroDto.passwordHash, 10);
+        void this.emailService
+          .sendRegistroExistenteEmail(
+            existente.userName,
+            `${existente.nombre ?? ''} ${existente.apellidoPaterno ?? ''}`.trim(),
+          )
+          .catch((emailError: unknown) =>
+            this.loggerService.error(
+              'AuthService',
+              'Error al enviar aviso de registro existente',
+              emailError,
+            ),
+          );
+        await this.bitacoraLogger.logToBitacora(
+          'Usuarios',
+          'Intento de registro con un correo ya registrado.',
+          'CREATE',
+          { idUsuarioExistente: Number(existente.id) },
+          Number(existente.id),
+          2,
+          EstatusEnumBitcora.ERROR,
+          'Correo ya registrado (respuesta genérica)',
+        );
+        return this.respuestaRegistroGenerica();
+      }
 
       // Si no se proporciona numeroSerieMonedero, generar uno aleatorio único y crear el monedero
       if (!createAltaPasajaroDto.numeroSerieMonedero) {
@@ -919,19 +963,8 @@ LEFT JOIN LicenciasJSON lj ON lj.IdUsuario = du.IdUsuario;
         EstatusEnumBitcora.SUCCESS,
       );
 
-      const { passwordHash: _, ...usuarioSinPassword } = newUser;
-
-      //Api response
-      const result: ApiCrudResponse = {
-        status: 'success',
-        message: 'Usuario creado correctamente',
-        data: {
-          id: Number(usuarioSinPassword.id),
-          nombre:
-            `${usuarioSinPassword.nombre} ${usuarioSinPassword.apellidoPaterno}`.trim(),
-        },
-      };
-      return result;
+      // H-39: misma respuesta para alta nueva y correo existente.
+      return this.respuestaRegistroGenerica();
     } catch (error) {
       if (error instanceof HttpException) {
         throw error;

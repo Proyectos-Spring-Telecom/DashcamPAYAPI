@@ -10,7 +10,10 @@ import {
   Min,
   Max,
   MaxLength,
+  Matches,
 } from 'class-validator';
+import { CLAVE_IDEMPOTENCIA_REGEX } from 'src/common/idempotencia';
+import { QR_TOKEN_REGEX } from 'src/common/qr-firma';
 
 export class CreateTransaccioneDebitoDto {
   @ApiProperty({
@@ -76,6 +79,17 @@ export class CreateTransaccioneDebitoDto {
   esQR?: boolean = false;
 
   @ApiPropertyOptional({
+    example: 'v1.eyJucyI6Ik1PTi0wMDAxIn0.abc',
+    description:
+      'WP-3.15c: token firmado leído del QR del monedero (campo "token"). ' +
+      'Obligatorio con esQR=true cuando QR_SIGNATURE_REQUIRED=true.',
+  })
+  @ValidateIf((o) => o.esQR === true && o.qrToken != null)
+  @IsString()
+  @Matches(QR_TOKEN_REGEX, { message: 'qrToken inválido' })
+  qrToken?: string;
+
+  @ApiPropertyOptional({
     example: false,
     description: 'Indica si se deben crear múltiples débitos',
     required: false,
@@ -108,5 +122,9 @@ export class CreateTransaccioneDebitoDto {
   @IsString()
   @IsOptional()
   @MaxLength(64)
+  @Matches(CLAVE_IDEMPOTENCIA_REGEX, {
+    message:
+      'claveIdempotencia debe tener 8-64 caracteres alfanuméricos, "-", "_", "." o ":"',
+  })
   claveIdempotencia?: string;
 }

@@ -37,7 +37,7 @@ export class CatTipoVerificacionesController {
     private readonly catTipoVerificacionesService: CatTipoVerificacionesService,
   ) {}
 
-  @Roles(1, 2)
+  @Roles(1) // N-05: catálogo global, solo superadministrador
   @Post()
   @ApiOperation({
     summary: 'Crear un nuevo tipo de verificación',
@@ -150,7 +150,7 @@ export class CatTipoVerificacionesController {
     return this.catTipoVerificacionesService.findOne(id);
   }
 
-  @Roles(1, 2)
+  @Roles(1) // N-05: catálogo global, solo superadministrador
   @Patch(':id')
   @ApiOperation({
     summary: 'Actualizar un tipo de verificación',
@@ -195,7 +195,7 @@ export class CatTipoVerificacionesController {
     );
   }
 
-  @Roles(1, 2)
+  @Roles(1) // N-05: catálogo global, solo superadministrador
   @Delete(':id')
   @ApiOperation({
     summary: 'Eliminar un tipo de verificación',

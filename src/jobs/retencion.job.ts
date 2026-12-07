@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { DataSource } from 'typeorm';
+import { conLockDistribuido } from '../common/db-lock';
 
 /**
  * H-53: purga por lotes de tablas de serie temporal y de tokens vencidos.
@@ -33,13 +34,14 @@ export class RetencionJob {
   ): Promise<void> {
     if (dias <= 0) return;
     let total = 0;
-    // eslint-disable-next-line no-constant-condition
+     
     while (true) {
       const n = await ejecutarLote(dias, this.lote);
       total += n;
       if (n < this.lote) break;
     }
-    if (total > 0) this.logger.log(`Retención ${etiqueta}: ${total} filas purgadas.`);
+    if (total > 0)
+      this.logger.log(`Retención ${etiqueta}: ${total} filas purgadas.`);
   }
 
   private afectadas(res: { affectedRows?: number } | undefined): number {
@@ -51,49 +53,56 @@ export class RetencionJob {
     if (this.corriendo) return;
     this.corriendo = true;
     try {
-      await this.purgarEnLotes(
-        'Posiciones',
-        async (dias, lote) =>
-          this.afectadas(
-            await this.dataSource.query(
-              'DELETE FROM Posiciones WHERE FHRegistro < (NOW() - INTERVAL ? DAY) LIMIT ?',
-              [dias, lote],
-            ),
-          ),
-        this.dias('RETENCION_POSICIONES_DIAS'),
-      );
-      await this.purgarEnLotes(
-        'Bitacora',
-        async (dias, lote) =>
-          this.afectadas(
-            await this.dataSource.query(
-              'DELETE FROM Bitacora WHERE FechaCreacion < (NOW() - INTERVAL ? DAY) LIMIT ?',
-              [dias, lote],
-            ),
-          ),
-        this.dias('RETENCION_BITACORA_DIAS'),
-      );
-      await this.purgarEnLotes(
-        'RefreshSessions',
-        async (dias, lote) =>
-          this.afectadas(
-            await this.dataSource.query(
-              'DELETE FROM RefreshSessions WHERE ExpiresAt < (NOW() - INTERVAL ? DAY) LIMIT ?',
-              [dias, lote],
-            ),
-          ),
-        this.dias('RETENCION_REFRESH_DIAS'),
-      );
-      await this.purgarEnLotes(
-        'CodigoAutenticacion',
-        async (dias, lote) =>
-          this.afectadas(
-            await this.dataSource.query(
-              'DELETE FROM CodigoAutenticacion WHERE FechaExpiracion < (NOW() - INTERVAL ? DAY) LIMIT ?',
-              [dias, lote],
-            ),
-          ),
-        this.dias('RETENCION_OTP_DIAS'),
+      // WP-4.5: una sola instancia purga aunque haya varias réplicas.
+      await conLockDistribuido(
+        this.dataSource,
+        'dcp:job:retencion',
+        async () => {
+          await this.purgarEnLotes(
+            'Posiciones',
+            async (dias, lote) =>
+              this.afectadas(
+                await this.dataSource.query(
+                  'DELETE FROM Posiciones WHERE FHRegistro < (NOW() - INTERVAL ? DAY) LIMIT ?',
+                  [dias, lote],
+                ),
+              ),
+            this.dias('RETENCION_POSICIONES_DIAS'),
+          );
+          await this.purgarEnLotes(
+            'Bitacora',
+            async (dias, lote) =>
+              this.afectadas(
+                await this.dataSource.query(
+                  'DELETE FROM Bitacora WHERE FechaCreacion < (NOW() - INTERVAL ? DAY) LIMIT ?',
+                  [dias, lote],
+                ),
+              ),
+            this.dias('RETENCION_BITACORA_DIAS'),
+          );
+          await this.purgarEnLotes(
+            'RefreshSessions',
+            async (dias, lote) =>
+              this.afectadas(
+                await this.dataSource.query(
+                  'DELETE FROM RefreshSessions WHERE ExpiresAt < (NOW() - INTERVAL ? DAY) LIMIT ?',
+                  [dias, lote],
+                ),
+              ),
+            this.dias('RETENCION_REFRESH_DIAS'),
+          );
+          await this.purgarEnLotes(
+            'CodigoAutenticacion',
+            async (dias, lote) =>
+              this.afectadas(
+                await this.dataSource.query(
+                  'DELETE FROM CodigoAutenticacion WHERE FechaExpiracion < (NOW() - INTERVAL ? DAY) LIMIT ?',
+                  [dias, lote],
+                ),
+              ),
+            this.dias('RETENCION_OTP_DIAS'),
+          );
+        },
       );
     } catch (e) {
       this.logger.error(`Retención falló: ${(e as Error).message}`);
