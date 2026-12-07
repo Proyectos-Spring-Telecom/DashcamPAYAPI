@@ -105,9 +105,11 @@ export class TenantOwnershipGuard implements CanActivate {
     // Crockford base32). El resto sigue restringido a `^\d{1,19}$`.
     const formato = meta.resolver.endsWith('BySerie')
       ? /^[A-Za-z0-9_-]{1,100}$/
-      : RESOLVERS_OPAQUE.has(meta.resolver)
-        ? /^(\d{1,19}|[0-9A-HJKMNP-TV-Z]{26})$/
-        : /^\d{1,19}$/;
+      : meta.resolver.endsWith('ByClave')
+        ? /^[A-Za-z0-9._:-]{1,100}$/
+        : RESOLVERS_OPAQUE.has(meta.resolver)
+          ? /^(\d{1,19}|[0-9A-HJKMNP-TV-Z]{26})$/
+          : /^\d{1,19}$/;
     if (!formato.test(String(id))) {
       throw new NotFoundException('Recurso no encontrado.');
     }

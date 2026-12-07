@@ -2,7 +2,7 @@ import { INestApplicationContext, WebSocketAdapter } from '@nestjs/common';
 import { MessageMappingProperties } from '@nestjs/websockets';
 import { Observable, fromEvent, EMPTY } from 'rxjs';
 import { mergeMap, filter } from 'rxjs/operators';
-import { Server, ServerOptions } from 'socket.io';
+import { Namespace, Server, ServerOptions } from 'socket.io';
 import { createAdapter } from '@socket.io/redis-adapter';
 import { Redis } from 'ioredis';
 import { Logger } from '@nestjs/common';
@@ -16,6 +16,7 @@ import { isOriginAllowed } from './cors-origins';
 export class SocketIOAdapter implements WebSocketAdapter {
   private static ioServer: Server | null = null;
   private static readonly logger = new Logger('SocketIOAdapter');
+  private static redisClientes: Redis[] = [];
 
   /**
    * H-16: escalado horizontal. Si REDIS_URL está definido, conecta el
@@ -26,10 +27,25 @@ export class SocketIOAdapter implements WebSocketAdapter {
     const url = process.env.REDIS_URL;
     if (!url) return;
     try {
-      const pub = new Redis(url, { lazyConnect: false, maxRetriesPerRequest: 3 });
+      // maxRetriesPerRequest: null -> los comandos esperan la reconexión en
+      // vez de rechazarse. Con un límite (antes 3), el SUBSCRIBE del adaptador
+      // se rechazaba sin manejador y el proceso entero se caía al arrancar con
+      // Redis inaccesible.
+      const pub = new Redis(url, {
+        lazyConnect: false,
+        maxRetriesPerRequest: null,
+      });
       const sub = pub.duplicate();
-      pub.on('error', (e) => this.logger.error(`Redis pub: ${e.message}`));
-      sub.on('error', (e) => this.logger.error(`Redis sub: ${e.message}`));
+      this.redisClientes = [pub, sub];
+      let ultimoAviso = 0;
+      const avisar = (quien: string, e: Error) => {
+        const ahora = Date.now();
+        if (ahora - ultimoAviso < 60_000) return;
+        ultimoAviso = ahora;
+        this.logger.error(`Redis ${quien}: ${e.message}`);
+      };
+      pub.on('error', (e) => avisar('pub', e));
+      sub.on('error', (e) => avisar('sub', e));
       server.adapter(createAdapter(pub, sub));
       this.logger.log('Socket.IO con adaptador Redis (escalado horizontal).');
     } catch (e) {
@@ -147,8 +163,19 @@ export class SocketIOAdapter implements WebSocketAdapter {
     return { data: payload.length === 1 ? payload[0] : payload };
   }
 
-  close(server: Server) {
-    void server.close();
+  /** Nest lo invoca al apagar (después de close). Libera las conexiones Redis. */
+  async dispose(): Promise<void> {
+    const clientes = SocketIOAdapter.redisClientes;
+    SocketIOAdapter.redisClientes = [];
+    await Promise.allSettled(clientes.map((c) => c.quit()));
+  }
+
+  close(server: Server | Namespace) {
+    // create() devuelve un Namespace para los gateways con namespace, que no
+    // tiene close(): se cierra el servidor raíz una sola vez.
+    const raiz = server instanceof Namespace ? server.server : server;
+    if (SocketIOAdapter.ioServer === null) return; // ya cerrado
+    void raiz.close();
     // Limpiar la instancia singleton al cerrar
     SocketIOAdapter.ioServer = null;
   }

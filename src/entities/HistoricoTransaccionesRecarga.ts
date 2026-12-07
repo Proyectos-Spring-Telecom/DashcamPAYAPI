@@ -5,6 +5,13 @@ import { applySchema } from 'src/common/apply-schema.decorator';
 @Index('FK_HistTransRec_NumeroSerieMonedero_idx', ['numeroSerieMonedero'], {})
 @Index('FK_HistTransRec_NumeroSerieValidador_idx', ['numeroSerieValidador'], {})
 @Index('FK_HistTransRec_CatTiposTransacciones_idx', ['idTipoTransaccion'], {})
+@Index(
+  'UQ_HistoricoTransaccionesRecarga_IdTransaccionOrigen',
+  ['idTransaccionOrigen'],
+  {
+    unique: true,
+  },
+)
 @Entity('HistoricoTransaccionesRecarga')
 export class HistoricoTransaccionesRecarga {
   @PrimaryGeneratedColumn({ type: 'bigint', name: 'Id' })

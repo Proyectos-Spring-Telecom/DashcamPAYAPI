@@ -6,8 +6,10 @@ import {
   IsPositive,
   IsString,
   Max,
+  Matches,
   MaxLength,
 } from 'class-validator';
+import { CLAVE_IDEMPOTENCIA_REGEX } from 'src/common/idempotencia';
 import { Transform } from 'class-transformer';
 import { EnumMetodoPago } from 'src/common/estatus.enum';
 
@@ -28,6 +30,10 @@ export class CreateReservaRecargaDto {
   @IsString()
   @IsNotEmpty()
   @MaxLength(64)
+  @Matches(CLAVE_IDEMPOTENCIA_REGEX, {
+    message:
+      'claveIdempotencia debe tener 8-64 caracteres alfanuméricos, "-", "_", "." o ":"',
+  })
   claveIdempotencia: string;
 
   @ApiProperty({ example: 'MON-670484-5477' })

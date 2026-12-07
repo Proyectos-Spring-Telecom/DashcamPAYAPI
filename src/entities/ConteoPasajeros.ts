@@ -20,6 +20,12 @@ import { applySchema } from 'src/common/apply-schema.decorator';
   ['fechaHora', 'numeroSerieContador'],
   {},
 )
+// D3-06: un conteo por contador y FechaHora (migración 1737900018000).
+@Index(
+  'UQ_ConteoPasajeros_Serie_FechaHora',
+  ['numeroSerieContador', 'fechaHora'],
+  { unique: true },
+)
 @Entity('ConteoPasajeros')
 export class ConteoPasajeros {
   @PrimaryGeneratedColumn({ type: 'bigint', name: 'Id' })

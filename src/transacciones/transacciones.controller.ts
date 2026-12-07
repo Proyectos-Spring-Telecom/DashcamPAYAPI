@@ -29,6 +29,7 @@ import {
 import { GetTransaccioneDto } from './dto/get-transacciones.dto';
 import { GetHistoricoRecargasDto } from './dto/get-historico-recargas.dto';
 import { Roles } from 'src/guard/roles.decorator';
+import { Throttle } from '@nestjs/throttler';
 
 @ApiTags('Transacciones')
 @Controller('transacciones')
@@ -57,6 +58,8 @@ export class TransaccionesController {
   }
 
   @Post('debito/tarjeta/reserva')
+  // T-C1/WP-2.4: límite propio para flujos TPV (además del global).
+  @Throttle({ default: { limit: 20, ttl: 60000 } })
   @Roles(1, 2, 3, 11)
   @UseGuards(JwtAuthGuard, TenantOwnershipGuard)
   @ApiOperation({
@@ -78,6 +81,10 @@ export class TransaccionesController {
   @Post('debito/tarjeta/reserva/:claveIdempotencia/cancelar')
   @Roles(1, 2, 3, 11)
   @UseGuards(JwtAuthGuard, TenantOwnershipGuard)
+  @TenantResource({
+    resolver: 'reservaDebitoTarjetaByClave',
+    idParam: 'claveIdempotencia',
+  })
   @ApiParam({ name: 'claveIdempotencia' })
   cancelarReservaDebitoTarjeta(
     @Param('claveIdempotencia') claveIdempotencia: string,
@@ -91,6 +98,8 @@ export class TransaccionesController {
   }
 
   @Post('debito/tarjeta')
+  // T-C1/WP-2.4: límite propio para flujos TPV (además del global).
+  @Throttle({ default: { limit: 20, ttl: 60000 } })
   @Roles(1, 2, 3, 11)
   @UseGuards(JwtAuthGuard, TenantOwnershipGuard)
   @ApiOperation({
@@ -110,6 +119,8 @@ export class TransaccionesController {
   }
 
   @Post('recarga/reserva')
+  // T-C1/WP-2.4: límite propio para flujos TPV (además del global).
+  @Throttle({ default: { limit: 20, ttl: 60000 } })
   @Roles(1, 2, 3, 11)
   @UseGuards(JwtAuthGuard, TenantOwnershipGuard)
   @ApiOperation({
@@ -119,10 +130,7 @@ export class TransaccionesController {
   })
   @ApiResponse({ status: 200, description: 'Reserva creada o reutilizada' })
   @ApiBody({ type: CreateReservaRecargaDto })
-  crearReservaRecarga(
-    @Body() dto: CreateReservaRecargaDto,
-    @Request() req,
-  ) {
+  crearReservaRecarga(@Body() dto: CreateReservaRecargaDto, @Request() req) {
     return this.transaccionesService.crearReservaRecargaTerminal(
       dto,
       Number(req.user.userId),
@@ -134,6 +142,10 @@ export class TransaccionesController {
   @Post('recarga/reserva/:claveIdempotencia/cancelar')
   @Roles(1, 2, 3, 11)
   @UseGuards(JwtAuthGuard, TenantOwnershipGuard)
+  @TenantResource({
+    resolver: 'reservaRecargaByClave',
+    idParam: 'claveIdempotencia',
+  })
   @ApiOperation({
     summary: 'Cancela una reserva de recarga TPV',
     description:

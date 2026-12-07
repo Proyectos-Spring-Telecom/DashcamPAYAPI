@@ -32,7 +32,7 @@ export class HttpStringResponseFilter implements ExceptionFilter {
         typeof res === 'string'
           ? res
           : typeof res === 'object' && res && 'message' in res
-            ? (res as { message: unknown }).message
+            ? (res).message
             : 'Error desconocido';
 
       response.status(status).send(safeClientMessage(message, status));

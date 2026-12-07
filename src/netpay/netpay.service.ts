@@ -23,7 +23,6 @@ import { AssignCardDto } from './dto/assign-card.dto';
 import { DireccionTarjetaDto } from './dto/direccion-tarjeta.dto';
 import { Confirm3DSDto } from './dto/confirm-3ds.dto';
 import { CancelRefundDto } from './dto/cancel-refund.dto';
-import { SecurityFlags } from 'src/common/security-flags';
 import { ProcessPaymentWithTokenDto } from './dto/process-payment-with-token.dto';
 import {
   NetpayReferenceIdResponse,
@@ -450,7 +449,7 @@ export class NetpayService {
         v: unknown,
       ): DireccionTarjetaDto | undefined => {
         if (v !== null && typeof v === 'object' && !Array.isArray(v)) {
-          return v as DireccionTarjetaDto;
+          return v;
         }
         return undefined;
       };
@@ -581,10 +580,10 @@ export class NetpayService {
     actor?: { userId?: number; cliente?: number; rol?: number },
   ): Promise<NetpayCardResponse> {
     try {
+      // V3-A-02: CVV prohibido siempre (PCI DSS 3.3.1), sin flag.
       if (
-        SecurityFlags.cvv2Forbidden() &&
-        ((assignCardDto as any).cvv2 != null ||
-          (assignCardDto as any).cvv != null)
+        (assignCardDto as any).cvv2 != null ||
+        (assignCardDto as any).cvv != null
       ) {
         throw new BadRequestException(
           'cvv2 no está permitido en esta operación.',

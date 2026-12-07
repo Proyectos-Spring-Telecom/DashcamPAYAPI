@@ -7,6 +7,8 @@ import {
   ParseIntPipe,
   Request,
   ForbiddenException,
+  Query,
+  DefaultValuePipe,
 } from '@nestjs/common';
 import { BitacoraLoggerService } from './bitacora.service';
 import { JwtAuthGuard } from 'src/guard/jwt-auth.guard';
@@ -31,6 +33,19 @@ export class BitacoraController {
     const cliente = req.user.cliente;
     const rol = req.user.rol;
     return await this.bitacoraService.findAllListBitacora(+cliente, +rol);
+  }
+
+  /**
+   * N-09: verificación de la cadena HMAC en un rango (máx. 5000 filas por
+   * llamada). Solo superadministrador.
+   */
+  @Get('integridad/cadena')
+  @Roles(1)
+  async verifyChain(
+    @Query('desde', new DefaultValuePipe(1), ParseIntPipe) desde: number,
+    @Query('hasta', new ParseIntPipe({ optional: true })) hasta?: number,
+  ) {
+    return await this.bitacoraService.verifyChain(desde, hasta);
   }
 
   // Debe ir antes de ':page/:limit': Express toma la primera que coincide y el
